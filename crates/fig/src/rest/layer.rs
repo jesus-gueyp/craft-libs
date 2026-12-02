@@ -168,6 +168,25 @@ impl<'a> Mapper<'a> {
             (Some(i), Some(p)) => i.overrides.get(p).map(Vec::as_slice).unwrap_or_default(),
             _ => &[],
         };
+        // The rows an outer instance writes for a scaled instance itself (its size) are in that
+        // instance's main space too, so they take its factor.
+        let nested_factor = if entries.is_empty() { 1.0 } else { super::component::instance_factor(base.get("symbolData")) };
+        let scaled_entries: Vec<OverrideRow<'a>>;
+        let entries = if nested_factor != 1.0 {
+            scaled_entries = entries
+                .iter()
+                .cloned()
+                .map(|mut e| {
+                    if e.entry == Entry::Override {
+                        e.scale *= nested_factor;
+                    }
+                    e
+                })
+                .collect();
+            scaled_entries.as_slice()
+        } else {
+            entries
+        };
         // Inside a scaled instance the main's lengths are the factor times as long; the rows of
         // the instance are at its scale already (#2091).
         let scale = inst.map_or(1.0, |i| i.scale);
@@ -181,12 +200,9 @@ impl<'a> Mapper<'a> {
         let main = View::of_scaled(base, scale);
         // The size and place a row gives, at the scale of the row (a nested instance's own rows
         // are at its enclosing main's scale).
-        let set = |k: &str| entries.iter().rev().filter(|e| e.entry != Entry::Stale).find_map(|e| e.row.get(k).map(|r| (r, e.scale)));
-        let set_size = || {
-            let (r, k) = set("size")?;
-            let (x, y) = size(r)?;
-            Some((scaled(x, k)?, scaled(y, k)?))
-        };
+        let set = |k: &str| entries.iter().rev().filter(|e| !e.entry.is_stale()).find_map(|e| e.row.get(k).map(|r| (r, e.scale)));
+        let content = content_sized(&view, parent);
+        let set_size = |fallback: Option<(f64, f64)>| rows_size(entries, content, fallback);
         let set_transform = || {
             let (r, k) = set("transform")?;
             let m = matrix(r)?;
@@ -196,9 +212,9 @@ impl<'a> Mapper<'a> {
         if let (Some(f), false, false, Some((w, h))) = (fit, derived, stacked, main.size()) {
             let t = main.transform().unwrap_or_default();
             let (fw, ft) = f.apply(w, h, t, view.str("horizontalConstraint"), view.str("verticalConstraint"));
-            view.fitted = Some((set_size().unwrap_or(fw), set_transform().unwrap_or(ft)));
-        } else if entries.iter().any(|e| e.entry == Entry::Stale && (e.row.get("size").is_some() || e.row.get("transform").is_some()))
-            && let Some(s) = set_size().or_else(|| main.size())
+            view.fitted = Some((set_size(Some(fw)).unwrap_or(fw), set_transform().unwrap_or(ft)));
+        } else if entries.iter().any(|e| e.entry.is_stale() && (e.row.get("size").is_some() || e.row.get("transform").is_some()))
+            && let Some(s) = set_size(main.size())
         {
             view.fitted = Some((s, set_transform().or_else(|| main.transform()).unwrap_or_default()));
         }
@@ -963,6 +979,73 @@ fn stand_in(ty: &str) -> Option<(&'static str, &'static str)> {
         "TEXT_PATH" => ("TEXT", "text off its path"),
         _ => return None,
     })
+}
+
+/// The size the rows give a layer ([`row_len`]), `fallback`'s along an axis they give none.
+fn rows_size(entries: &[OverrideRow], content: [bool; 2], fallback: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let w = row_len(entries, content, 0).or(fallback.map(|f| f.0))?;
+    let h = row_len(entries, content, 1).or(fallback.map(|f| f.1))?;
+    Some((w, h))
+}
+
+/// The size the rows give a layer along `axis` (0: width), the outer row's first. Derived rows
+/// accumulate: an outer instance that resizes a nested one restates the layout that changed, so a
+/// stale row's size still holds along an axis the nested instance kept, or that the layer sizes by
+/// its `content` ([`content_sized`]). A content size along one axis can depend on the other
+/// (wrapping text), so it holds only while the other axis does too.
+fn row_len(entries: &[OverrideRow], content: [bool; 2], axis: usize) -> Option<f64> {
+    let holds = |e: &OverrideRow| match e.entry {
+        Entry::Stale { resized } => {
+            let other = 1 - axis;
+            !resized[axis] || (content[axis] && (content[other] || !resized[other]))
+        }
+        _ => true,
+    };
+    entries.iter().rev().filter(|e| holds(e)).find_map(|e| {
+        let (x, y) = size(e.row.get("size")?)?;
+        scaled(if axis == 0 { x } else { y }, e.scale)
+    })
+}
+
+/// The axes (width, height) along which a layer sizes itself by its content rather than following
+/// its container: a text by its characters (both for auto width, the height for auto height), an
+/// auto layout by its layers where it hugs them. Grown or stretched by an auto layout parent, or
+/// stretched or scaled by its constraints, it follows the container along that axis.
+fn content_sized(v: &View, parent: Option<&View>) -> [bool; 2] {
+    let mut axes = match (v.str("type"), v.str("stackMode")) {
+        (Some("TEXT"), _) => match v.str("textAutoResize") {
+            Some("WIDTH_AND_HEIGHT") => [true, true],
+            Some("HEIGHT") => [false, true],
+            _ => [false, false],
+        },
+        (_, Some(mode @ ("HORIZONTAL" | "VERTICAL"))) => {
+            let hugs = |k: &str| v.str(k).is_some_and(|s| s.starts_with("RESIZE_TO_FIT"));
+            // A flow that records no sizing for its primary axis sizes it by its content (as `auto_layout`).
+            let primary = v.get("stackPrimarySizing").is_none() || hugs("stackPrimarySizing");
+            let counter = hugs("stackCounterSizing");
+            if mode == "HORIZONTAL" { [primary, counter] } else { [counter, primary] }
+        }
+        _ => [false, false],
+    };
+    match parent.and_then(|p| p.str("stackMode")) {
+        Some(mode @ ("HORIZONTAL" | "VERTICAL")) if v.str("stackPositioning") != Some("ABSOLUTE") => {
+            let primary = usize::from(mode == "VERTICAL");
+            if v.num("stackChildPrimaryGrow").is_some_and(|g| g > 0.0) {
+                axes[primary] = false;
+            }
+            if v.str("stackChildAlignSelf") == Some("STRETCH") {
+                axes[1 - primary] = false;
+            }
+        }
+        _ => {
+            for (axis, k) in [(0, "horizontalConstraint"), (1, "verticalConstraint")] {
+                if matches!(v.str(k), Some("STRETCH" | "SCALE")) {
+                    axes[axis] = false;
+                }
+            }
+        }
+    }
+    axes
 }
 
 /// How a layer sizes and sits in an auto layout parent.

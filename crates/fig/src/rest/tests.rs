@@ -18,9 +18,9 @@ enum PaintType SOLID GRADIENT_LINEAR IMAGE EMOJI
 enum ImageScaleMode STRETCH FIT FILL TILE
 enum WindingRule NONZERO ODD
 enum StyleType NONE FILL TEXT
-enum StackMode NONE HORIZONTAL VERTICAL
+enum StackMode NONE HORIZONTAL VERTICAL GRID
 enum PropType BOOL TEXT
-enum VariableField MISSING VISIBLE TEXT_DATA
+enum VariableField MISSING VISIBLE TEXT_DATA STACK_SPACING
 enum DataType BOOLEAN FLOAT STRING ALIAS COLOR PROP_REF EXPRESSION
 enum ResolvedType BOOLEAN FLOAT STRING COLOR
 enum InteractionType ON_CLICK ON_HOVER
@@ -38,6 +38,7 @@ enum TransitionType INSTANT_TRANSITION DISSOLVE SMART_ANIMATE
 enum EasingType IN_CUBIC OUT_CUBIC
 enum ConstraintType MIN CENTER MAX STRETCH SCALE
 enum LeadingTrim NONE CAP_HEIGHT
+enum NumberUnits RAW PIXELS PERCENT
 struct GUID uint sessionID, uint localID
 struct Color float r, float g, float b, float a
 struct Vector float x, float y
@@ -58,6 +59,7 @@ message ConnectorControlPoint Vector position, Vector axis
 message VariableData AnyValue value, DataType dataType
 message Paint PaintType type, Color color, float opacity, bool visible, Image image, Matrix transform, ColorStop[] stops, VariableData colorVar, ImageScaleMode imageScaleMode
 message ParentIndex GUID guid, string position
+message Number float value, NumberUnits units
 message FontName string family, string style, string postscript
 message TextData string characters, uint[] characterStyleIDs, NodeChange[] styleOverrideTable
 message Path WindingRule windingRule, uint commandsBlob
@@ -65,7 +67,7 @@ message GUIDPath GUID[] guids
 message SymbolData GUID symbolID, NodeChange[] symbolOverrides, float uniformScaleFactor
 message StyleId GUID guid, AssetRef assetRef
 message PropValue bool boolValue, TextData textValue
-message PropDef GUID id, string name, PropValue initialValue, PropType type
+message PropDef GUID id, string name, PropValue initialValue, PropType type, GUID parentPropDefId
 message PropAssignment GUID defID, PropValue value
 message MapEntry VariableData variableData, VariableField variableField
 message VariableDataMap MapEntry[] entries
@@ -78,7 +80,7 @@ message Event InteractionType interactionType
 message Action GUID transitionNodeID, TransitionType transitionType, float transitionDuration, EasingType easingType, ConnectionType connectionType, NavigationType navigationType, VariableTarget targetVariable, VariableData targetVariableData, VariableSetID targetVariableSetID, GUID targetVariableModeID, ConditionalActions[] conditionalActions
 message Interaction Event event, Action[] actions
 message StartingPoint string name, string position
-message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, bool visible, float opacity, Vector size, Matrix transform, Paint[] fillPaints, Paint[] strokePaints, float strokeWeight, float cornerRadius, bool resizeToFit, bool internalOnly, float fontSize, FontName fontName, TextData textData, uint styleID, Path[] fillGeometry, Path[] strokeGeometry, StyleType styleType, StyleId styleIdForFill, SymbolData symbolData, PropDef[] componentPropDefs, PropAssignment[] componentPropAssignments, VariableDataMap parameterConsumptionMap, SetMode[] variableSetModes, VariableID variableSetID, ResolvedType variableResolvedType, Values variableDataValues, ModeMap variableModeBySetMap, Interaction[] prototypeInteractions, StartingPoint prototypeStartingPoint, GUIDPath guidPath, StackMode stackMode, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, uint count, float starInnerScale, VectorData vectorData, StrokeCap strokeCap, StrokeJoin strokeJoin, VectorMirror handleMirroring, ShapeWithTextType shapeWithTextType, ConnectorEndpoint connectorStart, ConnectorEndpoint connectorEnd, StrokeCap connectorStartCap, StrokeCap connectorEndCap, ConnectorLineStyle connectorLineStyle, ConstraintType horizontalConstraint, ConstraintType verticalConstraint, NodeChange[] derivedSymbolData, string key, string version, LeadingTrim leadingTrim, float[] dashPattern, ConnectorControlPoint[] connectorControlPoints, NodePhase phase, GUID overriddenSymbolID
+message NodeChange GUID guid, ParentIndex parentIndex, NodeType type, string name, bool visible, float opacity, Vector size, Matrix transform, Paint[] fillPaints, Paint[] strokePaints, float strokeWeight, float cornerRadius, bool resizeToFit, bool internalOnly, float fontSize, FontName fontName, TextData textData, uint styleID, Path[] fillGeometry, Path[] strokeGeometry, StyleType styleType, StyleId styleIdForFill, SymbolData symbolData, PropDef[] componentPropDefs, PropAssignment[] componentPropAssignments, VariableDataMap parameterConsumptionMap, SetMode[] variableSetModes, VariableID variableSetID, ResolvedType variableResolvedType, Values variableDataValues, ModeMap variableModeBySetMap, Interaction[] prototypeInteractions, StartingPoint prototypeStartingPoint, GUIDPath guidPath, StackMode stackMode, float stackSpacing, float stackHorizontalPadding, float stackVerticalPadding, uint count, float starInnerScale, VectorData vectorData, StrokeCap strokeCap, StrokeJoin strokeJoin, VectorMirror handleMirroring, ShapeWithTextType shapeWithTextType, ConnectorEndpoint connectorStart, ConnectorEndpoint connectorEnd, StrokeCap connectorStartCap, StrokeCap connectorEndCap, ConnectorLineStyle connectorLineStyle, ConstraintType horizontalConstraint, ConstraintType verticalConstraint, NodeChange[] derivedSymbolData, string key, string version, LeadingTrim leadingTrim, float[] dashPattern, ConnectorControlPoint[] connectorControlPoints, NodePhase phase, GUID overriddenSymbolID, Number lineHeight
 message Blob byte[] bytes
 message Message NodeChange[] nodeChanges, Blob[] blobs
 ";
@@ -567,6 +569,182 @@ fn the_outlined_stroke_note_is_read_only_under_the_key_given() {
     assert_eq!(named(&out.json, "R")["outlinedStroke"], json!({"weight": 3}));
 }
 
+/// A colour variable whose Dark value is another variable at 10% (`COMPOSE_COLOR`), and one whose
+/// Dark value is an arithmetic expression.
+fn composed_colour_message() -> Kv<'static> {
+    let modes = arr(vec![
+        o(vec![("id", g(90)), ("name", s("Light")), ("sortPosition", s("!"))]),
+        o(vec![("id", g(91)), ("name", s("Dark")), ("sortPosition", s("\""))]),
+    ]);
+    let expression = |function: &'static str, args: Vec<Kv<'static>>| {
+        o(vec![
+            ("value", o(vec![("expressionValue", o(vec![("expressionFunction", e(function)), ("expressionArguments", arr(args))]))])),
+            ("dataType", e("EXPRESSION")),
+        ])
+    };
+    let float = |x: f64| o(vec![("value", o(vec![("floatValue", f(x))])), ("dataType", e("FLOAT"))]);
+    let values = |dark: Kv<'static>| {
+        o(vec![(
+            "entries",
+            arr(vec![
+                o(vec![("modeID", g(90)), ("variableData", alias_data(5))]),
+                o(vec![("modeID", g(91)), ("variableData", dark)]),
+            ]),
+        )])
+    };
+    let colour = |id: u64, pos: &str, name: &str, values: Kv<'static>| {
+        node(id, Some((2, pos)), "VARIABLE", name, vec![
+            ("variableSetID", o(vec![("guid", g(4))])),
+            ("variableResolvedType", e("COLOR")),
+            ("variableDataValues", values),
+        ])
+    };
+    let base = o(vec![(
+        "entries",
+        arr(vec![
+            o(vec![("modeID", g(90)), ("variableData", o(vec![("value", o(vec![("colorValue", rgb(0.1, 0.2, 0.3))])), ("dataType", e("COLOR"))]))]),
+            o(vec![("modeID", g(91)), ("variableData", o(vec![("value", o(vec![("colorValue", rgb(0.9, 0.8, 0.7))])), ("dataType", e("COLOR"))]))]),
+        ]),
+    )]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(4, Some((2, "!")), "VARIABLE_SET", "Theme", vec![("variableSetModes", modes)]),
+        colour(5, "\"", "base", base),
+        colour(6, "#", "border", values(expression("COMPOSE_COLOR", vec![alias_data(5), float(10.0)]))),
+        colour(7, "$", "sum", values(expression("ADDITION", vec![float(1.0), float(2.0)]))),
+    ];
+    o(vec![("nodeChanges", arr(nodes))])
+}
+
+#[test]
+fn a_composed_colour_value_keeps_its_source_and_opacity() {
+    let msg = composed_colour_message();
+    let json = mapped(&msg).json;
+    let border = &json["meta"]["variables"]["1:6"]["valuesByMode"];
+    assert_eq!(border["1:90"], json!({"type": "VARIABLE_ALIAS", "id": "1:5"}));
+    assert_eq!(
+        border["1:91"],
+        json!({"type": "EXPRESSION", "value": {"expressionFunction": "COMPOSE_COLOR", "expressionArguments": [
+            {"type": "ALIAS", "value": {"type": "VARIABLE_ALIAS", "id": "1:5"}},
+            {"type": "FLOAT", "value": 10.0},
+        ]}, "resolvedType": "COLOR"})
+    );
+    // Other expressions still have no value outside a prototype.
+    let sum = &json["meta"]["variables"]["1:7"]["valuesByMode"];
+    assert!(sum.get("1:91").is_none(), "{sum}");
+}
+
+#[test]
+fn a_linked_text_style_owns_case_and_decoration() {
+    let text = |chars: &str| o(vec![("characters", s(chars))]);
+    let link = |id: u64| o(vec![("guid", g(id))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(3, Some((2, "!")), "TEXT", "label", vec![("styleType", e("TEXT")), ("fontSize", f(12.0))]),
+        node(4, Some((2, "\"")), "TEXT", "caps", vec![("styleType", e("TEXT")), ("fontSize", f(12.0)), ("textCase", e("UPPER"))]),
+        // Copies left on the layer from before it took the style.
+        node(10, Some((1, "!")), "TEXT", "Stale", vec![
+            ("textData", text("Label")),
+            ("styleIdForText", link(3)),
+            ("textCase", e("UPPER")),
+            ("textDecoration", e("STRIKETHROUGH")),
+        ]),
+        node(11, Some((1, "\"")), "TEXT", "Caps", vec![("textData", text("Label")), ("styleIdForText", link(4)), ("textCase", e("ORIGINAL"))]),
+        node(12, Some((1, "#")), "TEXT", "Unstyled", vec![
+            ("textData", text("Label")),
+            ("textCase", e("UPPER")),
+            ("textDecoration", e("UNDERLINE")),
+        ]),
+    ];
+    let msg = o(vec![("nodeChanges", arr(nodes))]);
+    let json = mapped(&msg).json;
+    let typography = |name: &str| {
+        let style = &named(&json, name)["style"];
+        (style["textCase"].as_str().map(str::to_owned), style["textDecoration"].as_str().map(str::to_owned))
+    };
+    let pair = |c: &str, d: &str| (Some(c.to_owned()), Some(d.to_owned()));
+    assert_eq!(typography("Stale"), pair("ORIGINAL", "NONE"));
+    assert_eq!(typography("Caps"), pair("UPPER", "NONE"));
+    assert_eq!(typography("Unstyled"), pair("UPPER", "UNDERLINE"));
+}
+
+#[test]
+fn a_padding_the_file_leaves_out_is_zero() {
+    let row = |id: u64, pos: &str, name: &str, padding: Vec<(&'static str, Kv<'static>)>| {
+        let mut fields = vec![("size", xy(100.0, 40.0)), ("stackMode", e("HORIZONTAL"))];
+        fields.extend(padding);
+        node(id, Some((1, pos)), "FRAME", name, fields)
+    };
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        // Zero paddings aren't written: only the top and left are set here.
+        row(10, "!", "Top and left", vec![("stackVerticalPadding", f(8.0)), ("stackHorizontalPadding", f(12.0))]),
+        row(11, "\"", "All four", vec![
+            ("stackVerticalPadding", f(8.0)),
+            ("stackHorizontalPadding", f(12.0)),
+            ("stackPaddingBottom", f(4.0)),
+            ("stackPaddingRight", f(6.0)),
+        ]),
+        row(12, "#", "Bottom and right", vec![("stackPaddingBottom", f(4.0)), ("stackPaddingRight", f(6.0))]),
+    ];
+    let msg = o(vec![("nodeChanges", arr(nodes))]);
+    let json = mapped(&msg).json;
+    let padding = |name: &str| {
+        let n = named(&json, name);
+        ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(|k| n[k].as_f64().unwrap())
+    };
+    assert_eq!(padding("Top and left"), [8.0, 0.0, 0.0, 12.0]);
+    assert_eq!(padding("All four"), [8.0, 6.0, 4.0, 12.0]);
+    assert_eq!(padding("Bottom and right"), [0.0, 6.0, 4.0, 0.0]);
+}
+
+/// Everything a mapped value holds, as text (to look for ids anywhere in it).
+fn holds(v: &Value, needle: &str) -> bool {
+    v.to_string().contains(needle)
+}
+
+#[test]
+fn mains_used_only_inside_slot_content_come_along() {
+    let slot_def = o(vec![("id", g(70)), ("name", s("Content")), ("type", e("SLOT"))]);
+    let slot_ref = {
+        let data = o(vec![("value", o(vec![("propRefValue", o(vec![("defId", g(70))]))])), ("dataType", e("PROP_REF"))]);
+        o(vec![("entries", arr(vec![o(vec![("variableData", data), ("variableField", e("SLOT_CONTENT_ID"))])]))])
+    };
+    let assign = o(vec![
+        ("defID", g(70)),
+        ("varValue", o(vec![("value", o(vec![("slotContentIdValue", o(vec![("guid", g(40))]))])), ("dataType", e("SLOT_CONTENT_ID"))])),
+    ]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        // A library component the file keeps a copy of, used only inside the slot content below.
+        node(30, Some((2, "!")), "SYMBOL", "Chip", vec![("size", xy(20.0, 20.0))]),
+        node(31, Some((30, "!")), "RECTANGLE", "Chip body", vec![("size", xy(20.0, 20.0))]),
+        node(40, Some((2, "\"")), "FRAME", "Sheet content", vec![("isSlotContent", Kv::Bool(true)), ("size", xy(100.0, 40.0))]),
+        node(41, Some((40, "!")), "INSTANCE", "Chip", vec![("size", xy(20.0, 20.0)), ("symbolData", o(vec![("symbolID", g(30))]))]),
+        node(20, Some((1, "!")), "SYMBOL", "Sheet", vec![("size", xy(100.0, 40.0)), ("componentPropDefs", arr(vec![slot_def]))]),
+        node(21, Some((20, "!")), "FRAME", "Content", vec![("size", xy(100.0, 40.0)), ("parameterConsumptionMap", slot_ref)]),
+        node(10, Some((1, "\"")), "INSTANCE", "Sheet", vec![
+            ("size", xy(100.0, 40.0)),
+            ("symbolData", o(vec![("symbolID", g(20))])),
+            ("componentPropAssignments", arr(vec![assign])),
+        ]),
+    ];
+    let msg = o(vec![("nodeChanges", arr(nodes))]);
+    let out = mapped(&msg);
+    let json = &out.json;
+    let chip = named(json, "Chip");
+    assert_eq!(chip["componentId"], "1:30", "{chip}");
+    // The copy of the main the slot's instance names is mapped with the file.
+    assert!(holds(&json[FIG_LIBRARY_CONTEXTS_FIELD], "\"1:30\""), "{}", json[FIG_LIBRARY_CONTEXTS_FIELD]);
+}
+
 #[test]
 fn no_variable_table_outlives_the_mapping() {
     let msg = message();
@@ -790,4 +968,463 @@ fn deep_nesting_stops_at_the_limit_within_a_small_stack() {
         }
     };
     std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// Checked live: an override row of an instance scaled with the Scale tool is in its main's space
+/// (an override stroke weight of 4 draws at 3 under a factor of 0.75); derived rows are at the
+/// instance's scale already.
+#[test]
+fn a_scaled_instances_override_rows_take_its_factor() {
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let scaled = o(vec![
+        ("symbolID", g(10)),
+        ("symbolOverrides", arr(vec![row(&[11], vec![("strokeWeight", f(4.0))])])),
+        ("uniformScaleFactor", f(0.75)),
+    ]);
+    let msg = o(vec![(
+        "nodeChanges",
+        arr(vec![
+            node(1, None, "DOCUMENT", "Document", vec![]),
+            n(2, 1, "CANVAS", "Page", vec![]),
+            n(10, 2, "SYMBOL", "Icon", vec![("size", xy(24.0, 24.0))]),
+            n(11, 10, "ROUNDED_RECTANGLE", "Mark", vec![("size", xy(24.0, 24.0)), ("strokeWeight", f(2.0))]),
+            n(20, 2, "INSTANCE", "Small icon", vec![("size", xy(18.0, 18.0)), ("symbolData", scaled)]),
+        ]),
+    )]);
+    let json = mapped(&msg).json;
+    let mark = &named(&json, "Small icon")["children"][0];
+    assert_eq!(mark["strokeWeight"].as_f64(), Some(3.0), "{mark}");
+}
+
+/// Rows an outer instance writes into a scaled instance nested in its main are in that nested
+/// main's space too, so they take the nested factor (checked on a real file: a row size of
+/// 42.667 draws at 32 and a stroke weight of 4 at 3 under a nested factor of 0.75); the derived
+/// rows stay as they are.
+#[test]
+fn an_outer_instances_rows_take_the_factor_of_the_scaled_instance_they_address() {
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let nested = o(vec![("symbolID", g(20)), ("uniformScaleFactor", f(0.75))]);
+    let outer = o(vec![
+        ("symbolID", g(10)),
+        ("symbolOverrides", arr(vec![row(&[12], vec![("size", xy(42.0, 42.0))]), row(&[12, 21], vec![("strokeWeight", f(4.0))])])),
+    ]);
+    let msg = o(vec![(
+        "nodeChanges",
+        arr(vec![
+            node(1, None, "DOCUMENT", "Document", vec![]),
+            n(2, 1, "CANVAS", "Page", vec![]),
+            n(20, 2, "SYMBOL", "Icon", vec![("size", xy(24.0, 24.0))]),
+            n(21, 20, "ROUNDED_RECTANGLE", "Mark", vec![("size", xy(24.0, 24.0)), ("strokeWeight", f(2.0))]),
+            n(10, 2, "SYMBOL", "Button", vec![("size", xy(60.0, 60.0))]),
+            n(12, 10, "INSTANCE", "Icon slot", vec![("size", xy(18.0, 18.0)), ("symbolData", nested)]),
+            n(30, 2, "INSTANCE", "Button copy", vec![("size", xy(60.0, 60.0)), ("symbolData", outer)]),
+        ]),
+    )]);
+    let json = mapped(&msg).json;
+    let slot = &named(&json, "Button copy")["children"][0];
+    assert_eq!(slot["size"]["x"].as_f64(), Some(31.5), "{slot}");
+    assert_eq!(slot["children"][0]["strokeWeight"].as_f64(), Some(3.0), "{slot}");
+}
+
+/// A library copy of a collection keeps its mode ids: Figma applies a mode chosen for one to the
+/// other (checked against the paints Figma caches on plain layers: a frame set to Light on a local
+/// collection shows its library copy's variables in Light).
+#[test]
+fn a_mode_chosen_for_a_collection_holds_for_its_library_copy() {
+    let modes = || {
+        arr(vec![
+            o(vec![("id", g(90)), ("name", s("Dark")), ("sortPosition", s("!"))]),
+            o(vec![("id", g(91)), ("name", s("Light")), ("sortPosition", s("\""))]),
+        ])
+    };
+    let mode_map = o(vec![(
+        "entries",
+        arr(vec![o(vec![("variableSetID", o(vec![("guid", g(4))])), ("variableModeID", g(91))])]),
+    )]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(4, Some((2, "!")), "VARIABLE_SET", "Semantic", vec![("variableSetModes", modes())]),
+        node(8, Some((2, "\"")), "VARIABLE_SET", "Semantic", vec![("variableSetModes", modes()), ("key", s("lib-semantic")), ("version", s("1:1"))]),
+        node(10, Some((1, "!")), "FRAME", "Light screen", vec![("size", xy(100.0, 100.0)), ("variableModeBySetMap", mode_map)]),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let screen = named(&json, "Light screen");
+    assert_eq!(screen["explicitVariableModes"], json!({"1:4": "1:91", "1:8": "1:91"}), "{screen}");
+}
+
+/// A grid's gaps are its row and column gaps: a stack spacing variable still bound on it (from
+/// before it became a grid) draws nothing in Figma, so it isn't bound to the gap.
+#[test]
+fn a_grid_drops_a_stack_spacing_binding() {
+    let consumption = o(vec![(
+        "entries",
+        arr(vec![o(vec![("variableData", alias_data(5)), ("variableField", e("STACK_SPACING"))])]),
+    )]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(10, Some((1, "!")), "FRAME", "Grid", vec![("size", xy(100.0, 100.0)), ("stackMode", e("GRID")), ("variableConsumptionMap", consumption.clone())]),
+        node(11, Some((1, "\"")), "FRAME", "Row", vec![("size", xy(100.0, 100.0)), ("stackMode", e("HORIZONTAL")), ("variableConsumptionMap", consumption)]),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    assert!(named(&json, "Grid").get("boundVariables").and_then(|b| b.get("itemSpacing")).is_none(), "{}", named(&json, "Grid"));
+    assert!(named(&json, "Row")["boundVariables"].get("itemSpacing").is_some(), "{}", named(&json, "Row"));
+}
+
+/// A text property value.
+fn text_value(t: &'static str) -> Kv<'static> {
+    o(vec![("textValue", o(vec![("characters", s(t))]))])
+}
+
+fn text_assignment(def: u64, t: &'static str) -> Kv<'static> {
+    o(vec![("defID", g(def)), ("value", text_value(t))])
+}
+
+/// A variant of a set: owns copy `copy` of the set's property `def`, and shows it in a text layer.
+fn variant(id: u64, set: u64, def: u64, copy: u64, shown: &'static str, more: Vec<Kv<'static>>) -> Vec<Kv<'static>> {
+    let copies = arr(vec![o(vec![("id", g(copy)), ("parentPropDefId", g(def))])]);
+    let mut kids = vec![node(id + 100, Some((id, "!")), "TEXT", "Text", vec![
+        ("textData", o(vec![("characters", s(shown))])),
+        ("parameterConsumptionMap", prop_ref(copy, "TEXT_DATA")),
+    ])];
+    kids.extend(more);
+    let mut nodes = vec![node(id, Some((set, "!")), "SYMBOL", "Variant", vec![("componentPropDefs", copies)])];
+    nodes.extend(kids);
+    nodes
+}
+
+/// A set `set` with a TEXT property `def`, and two variants that each own a copy of it.
+fn label_set(set: u64, def: u64, a: (u64, u64), b: (u64, u64), shown: (&'static str, &'static str), more: Vec<Kv<'static>>) -> Vec<Kv<'static>> {
+    let defs = arr(vec![o(vec![("id", g(def)), ("name", s("Label")), ("type", e("TEXT")), ("initialValue", text_value("default"))])]);
+    let mut nodes = vec![node(set, Some((1, "!")), "FRAME", "Set", vec![("componentPropDefs", defs)])];
+    nodes.extend(variant(a.0, set, def, a.1, shown.0, more));
+    nodes.extend(variant(b.0, set, def, b.1, shown.1, vec![]));
+    nodes
+}
+
+fn shown_text(json: &Value, instance: &str) -> String {
+    named(json, instance)["children"][0]["characters"].as_str().unwrap_or_default().to_owned()
+}
+
+fn instance_of(id: u64, name: &str, main: u64, assignments: Vec<Kv<'static>>) -> Kv<'static> {
+    node(id, Some((1, "\"")), "INSTANCE", name, vec![
+        ("symbolData", o(vec![("symbolID", g(main))])),
+        ("componentPropAssignments", arr(assignments)),
+    ])
+}
+
+fn label_doc(assignments: Vec<Kv<'static>>) -> Value {
+    let mut nodes = vec![node(0, None, "DOCUMENT", "Document", vec![]), node(1, Some((0, "!")), "CANVAS", "Page A", vec![])];
+    nodes.extend(label_set(20, 70, (21, 71), (22, 72), ("A main", "B main"), vec![]));
+    nodes.push(instance_of(30, "Inst", 21, assignments));
+    mapped(&o(vec![("nodeChanges", arr(nodes))])).json
+}
+
+#[test]
+fn an_assignment_to_a_sibling_variants_copy_of_a_property_is_ignored() {
+    let json = label_doc(vec![text_assignment(72, "sibling")]);
+    assert_eq!(shown_text(&json, "Inst"), "A main");
+}
+
+#[test]
+fn only_the_copy_the_current_variant_owns_applies() {
+    let json = label_doc(vec![text_assignment(71, "mine"), text_assignment(72, "sibling")]);
+    assert_eq!(shown_text(&json, "Inst"), "mine");
+    let json = label_doc(vec![text_assignment(72, "sibling"), text_assignment(71, "mine")]);
+    assert_eq!(shown_text(&json, "Inst"), "mine");
+}
+
+#[test]
+fn a_nested_layers_own_assignment_survives_an_outer_row_assigning_a_siblings_copy() {
+    // The outer main holds a nested instance of variant 41, which assigns its own copy 81.
+    let nested = node(25, Some((21, "\"")), "INSTANCE", "Nested", vec![
+        ("symbolData", o(vec![("symbolID", g(41))])),
+        ("componentPropAssignments", arr(vec![text_assignment(81, "Print")])),
+    ]);
+    let mut nodes = vec![node(0, None, "DOCUMENT", "Document", vec![]), node(1, Some((0, "!")), "CANVAS", "Page A", vec![])];
+    nodes.extend(label_set(20, 70, (21, 71), (22, 72), ("A main", "B main"), vec![nested]));
+    nodes.extend(label_set(40, 80, (41, 81), (42, 82), ("Button", "Disabled"), vec![]));
+    // The outer instance's row for the nested one assigns only the other variant's copy.
+    let row = o(vec![("guidPath", o(vec![("guids", arr(vec![g(25)]))])), ("componentPropAssignments", arr(vec![text_assignment(82, "Other")]))]);
+    nodes.push(node(30, Some((1, "\"")), "INSTANCE", "Inst", vec![("symbolData", o(vec![("symbolID", g(21)), ("symbolOverrides", arr(vec![row]))]))]));
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    assert_eq!(shown_text(&json, "Nested"), "Print");
+}
+
+fn font(family: &'static str, style: &'static str) -> Kv<'static> {
+    o(vec![("family", s(family)), ("style", s(style))])
+}
+
+fn px(value: f64) -> Kv<'static> {
+    o(vec![("value", f(value)), ("units", e("PIXELS"))])
+}
+
+/// A page with TEXT styles 3 (Figtree Medium 14/20) and 4 (Mono Bold 10/12), a main whose text
+/// links style 3, and an instance of it whose row for that text sets `row`.
+fn styled_label(row: Vec<(&'static str, Kv<'static>)>) -> Value {
+    let link = |id: u64| o(vec![("guid", g(id))]);
+    let style = |id: u64, pos: &str, family: &'static str, face: &'static str, size: f64, line: f64| {
+        node(id, Some((2, pos)), "TEXT", "style", vec![
+            ("styleType", e("TEXT")),
+            ("fontName", font(family, face)),
+            ("fontSize", f(size)),
+            ("lineHeight", px(line)),
+        ])
+    };
+    let mut row = row;
+    row.insert(0, ("guidPath", o(vec![("guids", arr(vec![g(11)]))])));
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        style(3, "!", "Figtree", "Medium", 14.0, 20.0),
+        style(4, "\"", "Mono", "Bold", 10.0, 12.0),
+        node(10, Some((1, "!")), "SYMBOL", "Main", vec![]),
+        node(11, Some((10, "!")), "TEXT", "Label", vec![
+            ("textData", o(vec![("characters", s("Label"))])),
+            ("styleIdForText", link(3)),
+            ("fontName", font("Figtree", "Medium")),
+            ("fontSize", f(14.0)),
+        ]),
+        node(20, Some((1, "\"")), "INSTANCE", "Inst", vec![("symbolData", o(vec![("symbolID", g(10)), ("symbolOverrides", arr(vec![o(row)]))]))]),
+    ];
+    mapped(&o(vec![("nodeChanges", arr(nodes))])).json
+}
+
+fn typeface(json: &Value) -> (String, String, f64, f64) {
+    let style = &named(json, "Inst")["children"][0]["style"];
+    (
+        style["fontFamily"].as_str().unwrap_or_default().to_owned(),
+        style["fontStyle"].as_str().unwrap_or_default().to_owned(),
+        style["fontSize"].as_f64().unwrap_or_default(),
+        style["lineHeightPx"].as_f64().unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_linked_text_style_beats_plain_font_overrides() {
+    let json = styled_label(vec![("fontName", font("Inter", "Bold")), ("fontSize", f(13.0)), ("lineHeight", px(16.0))]);
+    assert_eq!(typeface(&json), ("Figtree".into(), "Medium".into(), 14.0, 20.0));
+}
+
+#[test]
+fn a_row_that_links_another_style_takes_its_font() {
+    let json = styled_label(vec![("styleIdForText", o(vec![("guid", g(4))])), ("fontName", font("Inter", "Bold")), ("fontSize", f(13.0))]);
+    assert_eq!(typeface(&json), ("Mono".into(), "Bold".into(), 10.0, 12.0));
+}
+
+/// A Selector main holding an Option instance (`option`: its size and derived rows in the
+/// Selector), the Option main a horizontal auto layout around one layer (`label`: its type and
+/// fields), and a Selector instance that resizes the Option (`outer`: its derived rows). Returns
+/// the layer as mapped.
+fn resized_option(
+    label: (&'static str, Vec<(&'static str, Kv<'static>)>),
+    option: (Kv<'static>, Vec<Kv<'static>>),
+    outer: Vec<Kv<'static>>,
+) -> Value {
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let stack = |w: f64, h: f64| vec![("size", xy(w, h)), ("stackMode", e("HORIZONTAL")), ("stackHorizontalPadding", f(8.0))];
+    let option_fields = vec![("size", option.0), ("symbolData", o(vec![("symbolID", g(20))])), ("derivedSymbolData", arr(option.1))];
+    let msg = o(vec![(
+        "nodeChanges",
+        arr(vec![
+            node(1, None, "DOCUMENT", "Document", vec![]),
+            n(2, 1, "CANVAS", "Page", vec![]),
+            n(20, 2, "SYMBOL", "Option", stack(90.0, 28.0)),
+            n(21, 20, label.0, "Label", label.1),
+            n(10, 2, "SYMBOL", "Selector", stack(320.0, 36.0)),
+            n(12, 10, "INSTANCE", "Option slot", option_fields),
+            n(30, 2, "INSTANCE", "Selector copy", vec![("size", xy(320.0, 36.0)), ("symbolData", o(vec![("symbolID", g(10))])), ("derivedSymbolData", arr(outer))]),
+        ]),
+    )]);
+    let json = mapped(&msg).json;
+    named(&json, "Selector copy")["children"][0]["children"][0].clone()
+}
+
+fn size_of(layer: &Value) -> (f64, f64) {
+    (layer["size"]["x"].as_f64().unwrap_or(f64::NAN), layer["size"]["y"].as_f64().unwrap_or(f64::NAN))
+}
+
+/// Derived rows accumulate: an outer instance that resizes a nested one restates only the layout
+/// that changed, and a label sized by its characters keeps the size the nested instance's own rows
+/// give (checked on a real file: an Option resized from 113.33 to 99 wide keeps its "Oscuro" label
+/// 34 wide, as its centred place of 42.5 shows, where the main's label is 46).
+#[test]
+fn a_resized_nested_instance_keeps_the_size_of_a_label_sized_by_its_characters() {
+    let label = vec![("size", xy(46.0, 20.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(8.0, 4.0))];
+    let option = (xy(113.333, 28.0), vec![row(&[21], vec![("size", xy(34.0, 20.0)), ("transform", at(49.667, 4.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(99.0, 28.0)), ("transform", at(105.0, 4.0))]), row(&[12, 21], vec![("transform", at(42.5, 4.0))])];
+    let label = resized_option(("TEXT", label), option, outer);
+    assert_eq!(size_of(&label), (34.0, 20.0), "{label}");
+}
+
+/// A nested instance resized along one axis only keeps the derived sizes along the other (checked
+/// on a real file: an Alert kept 320 wide and made 44 high keeps its stretched title 262 wide, its
+/// own rows' width, where the main's title is 334).
+#[test]
+fn a_nested_instance_resized_along_one_axis_keeps_the_derived_sizes_along_the_other() {
+    let label = vec![("size", xy(334.0, 20.0)), ("textAutoResize", e("NONE")), ("stackChildAlignSelf", e("STRETCH"))];
+    let option = (xy(320.0, 60.0), vec![row(&[21], vec![("size", xy(262.0, 20.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(320.0, 44.0))])];
+    let label = resized_option(("TEXT", label), option, outer);
+    assert_eq!(size_of(&label).0, 262.0, "{label}");
+}
+
+/// A layer that follows the resized nested instance along an axis it was resized along doesn't
+/// keep the stale derived size there: its own size is the main's or its constraints'.
+#[test]
+fn a_resized_nested_instance_drops_the_stale_size_of_a_layer_that_follows_it() {
+    let label = vec![("size", xy(46.0, 20.0)), ("textAutoResize", e("NONE")), ("transform", at(8.0, 4.0))];
+    let option = (xy(113.333, 28.0), vec![row(&[21], vec![("size", xy(34.0, 20.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(99.0, 28.0))])];
+    let label = resized_option(("TEXT", label), option, outer);
+    assert_eq!(size_of(&label), (46.0, 20.0), "{label}");
+}
+
+/// An auto layout frame that hugs its content keeps its derived size in a resized nested instance
+/// (checked on a real file: a Trigger grown from 62 to 227.5 wide keeps its hugging content frame
+/// 38 wide, as its centred place of 94.75 shows, where the main's frame is 66).
+#[test]
+fn a_resized_nested_instance_keeps_the_size_of_a_frame_hugging_its_content() {
+    let content = vec![
+        ("size", xy(66.0, 20.0)),
+        ("stackMode", e("VERTICAL")),
+        ("stackCounterSizing", e("RESIZE_TO_FIT_WITH_IMPLICIT_SIZE")),
+        ("transform", at(12.0, 4.0)),
+    ];
+    let option = (xy(62.0, 28.0), vec![row(&[21], vec![("size", xy(38.0, 20.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(227.5, 28.0))]), row(&[12, 21], vec![("transform", at(94.75, 4.0))])];
+    let content = resized_option(("FRAME", content), option, outer);
+    assert_eq!(size_of(&content), (38.0, 20.0), "{content}");
+}
+
+fn place_of(layer: &Value) -> (f64, f64) {
+    let t = &layer["relativeTransform"];
+    (t[0][2].as_f64().unwrap_or(f64::NAN), t[1][2].as_f64().unwrap_or(f64::NAN))
+}
+
+/// An outer instance that relays out a nested one it resizes restates only the places that
+/// changed, so the nested instance's own rows still place the rest (checked on a real file: a
+/// Secondary button grown from 80 to 85 wide, its icon hidden, keeps its label at its own row's
+/// x of 12, the padding, where the main's label sits at 34 after the icon).
+#[test]
+fn a_relaid_out_nested_instance_keeps_the_places_its_own_rows_give() {
+    let label = vec![("size", xy(46.0, 20.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(34.0, 8.0))];
+    let option = (xy(80.0, 36.0), vec![row(&[21], vec![("size", xy(56.0, 20.0)), ("transform", at(12.0, 8.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(85.0, 36.0))]), row(&[12, 21], vec![("size", xy(61.0, 20.0))])];
+    let label = resized_option(("TEXT", label), option, outer);
+    assert_eq!((place_of(&label), size_of(&label)), ((12.0, 8.0), (61.0, 20.0)), "{label}");
+}
+
+/// An outer instance that resizes a nested one without laying it out again (no rows below it)
+/// leaves the nested instance's own places stale: its layers keep the main's.
+#[test]
+fn a_nested_instance_resized_without_a_new_layout_drops_its_own_places() {
+    let label = vec![("size", xy(46.0, 20.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(34.0, 8.0))];
+    let option = (xy(80.0, 36.0), vec![row(&[21], vec![("size", xy(56.0, 20.0)), ("transform", at(12.0, 8.0))])]);
+    let outer = vec![row(&[12], vec![("size", xy(85.0, 36.0))])];
+    let label = resized_option(("TEXT", label), option, outer);
+    assert_eq!(place_of(&label), (34.0, 8.0), "{label}");
+}
+
+/// A page with TEXT styles 3 (Figtree Medium 14/20) and 4 (Mono Bold 10/12), and one layer `Mixed`
+/// linking style 3 whose characters "abcd" run through override entries `table` by `ids`.
+fn mixed_label(ids: [u64; 4], table: Vec<Kv<'static>>) -> Value {
+    let link = |id: u64| o(vec![("guid", g(id))]);
+    let style = |id: u64, pos: &str, family: &'static str, face: &'static str, size: f64, line: f64| {
+        node(id, Some((2, pos)), "TEXT", "style", vec![
+            ("styleType", e("TEXT")),
+            ("fontName", font(family, face)),
+            ("fontSize", f(size)),
+            ("lineHeight", px(line)),
+        ])
+    };
+    let td = o(vec![("characters", s("abcd")), ("characterStyleIDs", arr(ids.iter().map(|i| u(*i)).collect())), ("styleOverrideTable", arr(table))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        style(3, "!", "Figtree", "Medium", 14.0, 20.0),
+        style(4, "\"", "Mono", "Bold", 10.0, 12.0),
+        node(10, Some((1, "!")), "TEXT", "Mixed", vec![
+            ("textData", td),
+            ("styleIdForText", link(3)),
+            ("fontName", font("Figtree", "Medium")),
+            ("fontSize", f(14.0)),
+        ]),
+    ];
+    mapped(&o(vec![("nodeChanges", arr(nodes))])).json
+}
+
+#[test]
+fn a_run_that_links_its_own_text_style_takes_that_styles_type() {
+    let link = |id: u64| o(vec![("guid", g(id))]);
+    let entry = |id: u64, more: Vec<(&'static str, Kv<'static>)>| {
+        let mut fields = vec![("styleID", u(id)), ("styleIdForText", link(4)), ("fillPaints", arr(vec![solid(1.0, 0.0, 0.0)]))];
+        fields.extend(more);
+        o(fields)
+    };
+    // Run 7 links style 4 alone; run 8 links it and overrides its face and decoration.
+    let json = mixed_label([0, 7, 8, 8], vec![
+        entry(7, vec![]),
+        entry(8, vec![("fontName", font("Inter", "Regular")), ("textDecoration", e("STRIKETHROUGH"))]),
+    ]);
+    let table = &named(&json, "Mixed")["styleOverrideTable"];
+    let run = |id: &str| {
+        let r = &table[id];
+        (
+            r["fontFamily"].as_str().unwrap_or_default().to_owned(),
+            r["fontStyle"].as_str().unwrap_or_default().to_owned(),
+            r["fontSize"].as_f64().unwrap_or_default(),
+            r["lineHeightPx"].as_f64().unwrap_or_default(),
+            r["textDecoration"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    assert_eq!(run("7"), ("Mono".into(), "Bold".into(), 10.0, 12.0, "NONE".into()));
+    assert_eq!(run("8"), ("Inter".into(), "Regular".into(), 10.0, 12.0, "STRIKETHROUGH".into()));
+    assert_eq!(table["7"]["fills"].as_array().map(Vec::len), Some(1));
+}
+
+/// A main `Item` whose text "Same" (bound to TEXT property 70) runs bold through entry 1, and an
+/// instance `Inst` assigning `value` to that property.
+fn same_text_doc(value: Kv<'static>) -> Value {
+    let defs = arr(vec![o(vec![("id", g(70)), ("name", s("Label")), ("type", e("TEXT")), ("initialValue", text_value("Same"))])]);
+    let td = o(vec![
+        ("characters", s("Same")),
+        ("characterStyleIDs", arr(vec![u(1), u(1), u(1), u(1)])),
+        ("styleOverrideTable", arr(vec![o(vec![("styleID", u(1)), ("fontName", font("Inter", "Bold"))])])),
+    ]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(10, Some((1, "!")), "SYMBOL", "Item", vec![("componentPropDefs", defs)]),
+        node(11, Some((10, "!")), "TEXT", "Text", vec![("textData", td), ("parameterConsumptionMap", prop_ref(70, "TEXT_DATA"))]),
+        instance_of(30, "Inst", 10, vec![o(vec![("defID", g(70)), ("value", value)])]),
+    ];
+    mapped(&o(vec![("nodeChanges", arr(nodes))])).json
+}
+
+#[test]
+fn a_property_value_with_its_own_runs_restyles_the_same_text() {
+    let own = o(vec![
+        ("characters", s("Same")),
+        ("characterStyleIDs", arr(vec![u(2), u(2), u(2), u(2)])),
+        ("styleOverrideTable", arr(vec![o(vec![("styleID", u(2)), ("textDecoration", e("STRIKETHROUGH"))])])),
+    ]);
+    let json = same_text_doc(o(vec![("textValue", own)]));
+    let text = &named(&json, "Inst")["children"][0];
+    assert_eq!(text["characterStyleOverrides"], serde_json::json!([2, 2, 2, 2]));
+    assert_eq!(text["styleOverrideTable"]["2"]["textDecoration"], "STRIKETHROUGH");
+    assert!(text["styleOverrideTable"].get("1").is_none());
+}
+
+#[test]
+fn a_property_value_without_runs_clears_the_layers_runs_for_the_same_text() {
+    let json = same_text_doc(text_value("Same"));
+    let text = &named(&json, "Inst")["children"][0];
+    assert_eq!(text["characters"], "Same");
+    assert!(text.get("characterStyleOverrides").is_none());
+    assert!(text.get("styleOverrideTable").is_none());
 }

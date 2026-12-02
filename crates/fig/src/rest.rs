@@ -248,12 +248,13 @@ fn copy_len(o: &mut Obj, n: &View, from: &str, to: &str) {
     }
 }
 
-/// `x` at scale `k`; `None` when the result is not finite.
+/// `x` at scale `k`; `None` when the result is not finite. A scaled value is held to the format's
+/// own float width, so a value divided by `k` (as override rows are written) comes back as it was.
 fn scaled(x: f64, k: f64) -> Option<f64> {
     if k == 1.0 {
         return Some(x);
     }
-    let r = x * k;
+    let r = f64::from((x * k) as f32);
     r.is_finite().then_some(r)
 }
 
@@ -268,8 +269,8 @@ fn copy_str(o: &mut Obj, n: &View, from: &str, to: &str) {
 struct View<'a> {
     layers: Vec<&'a Kv<'a>>,
     /// The factor each layer's lengths take (`scales[i]` is for `layers[i]`): the layers of a main
-    /// inside a scaled instance have the instance's, the override and derived rows of the instance
-    /// 1, being at the instance's scale already (#2091).
+    /// inside a scaled instance have the instance's, as do the instance's override rows (in the
+    /// main's space); its derived rows 1, being at the instance's scale already (#2091).
     scales: Vec<f64>,
     /// Size and transform worked out from the constraints, over the layers' own.
     fitted: Option<((f64, f64), Affine)>,
@@ -396,6 +397,23 @@ impl<'a> View<'a> {
         self.get(k).and_then(Kv::str)
     }
 
+    /// String field `k` of a view [`Self::styled`] with `style`: from an override above the style's
+    /// row, else from the style; `None` when neither has it (the rows below the style are stale).
+    fn above_style(&self, style: &Kv, k: &str) -> Option<&'a str> {
+        let at = self.layers.iter().rposition(|l| std::ptr::eq(*l, style))?;
+        self.layers[at..].iter().rev().find_map(|l| l.get(k)).and_then(Kv::str)
+    }
+
+    /// This view up to and including `style`'s row, [`Self::styled`]: what a linked style leaves
+    /// when the plain overrides above it don't count.
+    fn through_style(&self, style: &Kv) -> Option<Self> {
+        let at = self.layers.iter().rposition(|l| std::ptr::eq(*l, style))? + 1;
+        let mut v = self.clone();
+        v.layers.truncate(at);
+        v.scales.truncate(at);
+        Some(v)
+    }
+
     fn flag(&self, k: &str) -> Option<bool> {
         self.get(k).and_then(Kv::bool)
     }
@@ -414,6 +432,9 @@ struct Mapper<'a> {
     /// The copies of a set's definitions each variant keeps (no name or type of their own; the
     /// variant's layers and its instances' assignments use them): copy id → the definition's id.
     prop_parents: BTreeMap<String, String>,
+    /// The symbols that hold each copy in `prop_parents` (several can share one copy id): only
+    /// they read it, so an assignment to a sibling variant's copy has no effect on the others.
+    prop_owners: BTreeMap<String, BTreeSet<String>>,
     /// File nodes by asset `key` and `version`: references can name a collection, variable or
     /// style as the asset instead of the guid, and the file carries the resources to resolve
     /// them (the collection node itself says the same `key`).
@@ -464,6 +485,7 @@ impl<'a> Mapper<'a> {
         let mut kids: BTreeMap<String, Vec<(&'a str, String)>> = BTreeMap::new();
         let mut prop_defs = BTreeMap::new();
         let mut prop_parents = BTreeMap::new();
+        let mut prop_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let changes = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
         // The last change of a GUID wins; a REMOVED change deletes what came before it.
         for n in changes {
@@ -493,6 +515,7 @@ impl<'a> Mapper<'a> {
                 if let (Some(name), Some(ty)) = (d.get("name").and_then(Kv::str), d.get("type").and_then(Kv::str)) {
                     prop_defs.insert(did.clone(), (format!("{name}#{did}"), ty));
                 } else if let Some(parent) = d.get("parentPropDefId").and_then(guid) {
+                    prop_owners.entry(did.clone()).or_default().insert(id.clone());
                     prop_parents.insert(did, parent);
                 }
             }
@@ -518,6 +541,7 @@ impl<'a> Mapper<'a> {
             blobs,
             prop_defs,
             prop_parents,
+            prop_owners,
             assets,
             styles: Obj::new(),
             components: Obj::new(),
@@ -633,6 +657,10 @@ pub(super) struct VarCanon {
     /// nodes (the last change of each guid, REMOVED ones gone), not from the asset index, which
     /// keeps the first node it met for a key and version even when a later change removed it.
     sets_by_key: HashMap<String, String>,
+    /// Every live collection by its mode ids (sorted, joined): the copies of one collection (the
+    /// local one and the library copies the file holds of it) share them.
+    sets_by_modes: HashMap<String, Vec<String>>,
+    set_modes: HashMap<String, String>,
 }
 
 thread_local! {
@@ -657,12 +685,22 @@ impl VarCanon {
         let mut copies: Vec<(String, String)> = Vec::new();
         let mut local = BTreeSet::new();
         let mut sets: HashMap<String, ((u64, u64), String)> = HashMap::new();
+        let mut by_modes: HashMap<String, Vec<String>> = HashMap::new();
+        let mut set_modes: HashMap<String, String> = HashMap::new();
         for (id, n) in &m.nodes {
             let ty = n.get("type").and_then(Kv::str);
             if !matches!(ty, Some("VARIABLE" | "VARIABLE_SET")) || n.get("isSoftDeleted").and_then(Kv::bool) == Some(true) {
                 continue;
             }
             if ty == Some("VARIABLE_SET") {
+                let mut ids: Vec<String> =
+                    n.get("variableSetModes").map(Kv::list).unwrap_or_default().iter().filter_map(|m| m.get("id").and_then(guid)).collect();
+                if !ids.is_empty() {
+                    ids.sort();
+                    let sig = ids.join("|");
+                    by_modes.entry(sig.clone()).or_insert_with(Vec::new).push(id.clone());
+                    set_modes.insert(id.clone(), sig);
+                }
                 if let Some(key) = n.get("key").and_then(Kv::str).filter(|k| !k.is_empty()) {
                     let rank = version_rank(n.get("version").and_then(Kv::str).unwrap_or(""));
                     let e = sets.entry(key.to_string()).or_insert_with(|| (rank, id.clone()));
@@ -690,6 +728,8 @@ impl VarCanon {
         t.by_key = newest.into_iter().map(|(k, (_, id))| (k, id)).collect();
         t.local = local;
         t.sets_by_key = sets.into_iter().map(|(k, (_, id))| (k, id)).collect();
+        t.sets_by_modes = by_modes;
+        t.set_modes = set_modes;
         VAR_CANON.with(|c| *c.borrow_mut() = Some(t));
         VarCanonGuard
     }
@@ -714,6 +754,17 @@ impl VarCanon {
     /// The newest live copy of the library collection with asset key `key`.
     pub(super) fn newest_set(key: &str) -> Option<String> {
         VAR_CANON.with(|c| c.borrow().as_ref().and_then(|t| t.sets_by_key.get(key).cloned()))
+    }
+
+    /// The other collections holding the same mode ids as collection node `id` (its library
+    /// copies, or the local collection they copy).
+    pub(super) fn mode_siblings(id: &str) -> Vec<String> {
+        VAR_CANON.with(|c| {
+            let c = c.borrow();
+            let Some(t) = c.as_ref() else { return Vec::new() };
+            let Some(sig) = t.set_modes.get(id) else { return Vec::new() };
+            t.sets_by_modes.get(sig).map(|v| v.iter().filter(|s| *s != id).cloned().collect()).unwrap_or_default()
+        })
     }
 
     /// Whether a table is installed on this thread (for tests: none outlives the mapping).

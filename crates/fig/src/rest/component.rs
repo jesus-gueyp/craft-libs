@@ -1,5 +1,4 @@
 use super::layer::own_text;
-use super::text::char_styles;
 use super::{BTreeMap, BTreeSet, Kv, MAX_DEPTH, MAX_SCALE_FACTOR, MIN_SCALE_FACTOR, Mapper, Obj, Rc, Value, View, guid, json, swap_guid};
 
 /// An override row names a layer of the main by its current GUID or by the `overrideKey` the
@@ -23,9 +22,19 @@ type Overrides<'a> = BTreeMap<Vec<String>, Vec<OverrideRow<'a>>>;
 pub(super) enum Entry {
     Override,
     Derived,
-    /// Derived layout of a nested instance for a size it no longer has: its size and place no
-    /// longer hold, the rest (resolved colours, text) still does.
-    Stale,
+    /// Derived layout of a nested instance for a size it no longer has: along the axes it was
+    /// resized along (`resized`: width, height) its layers' places and the sizes that follow it no
+    /// longer hold; the rest (sizes along the other axis, sizes set by content, resolved colours,
+    /// text) still does.
+    Stale {
+        resized: [bool; 2],
+    },
+}
+
+impl Entry {
+    pub(super) fn is_stale(self) -> bool {
+        matches!(self, Entry::Stale { .. })
+    }
 }
 
 /// One override or derived-layout row addressed to a layer.
@@ -45,6 +54,11 @@ pub(super) struct OverrideRow<'a> {
     /// factor of the layer of the enclosing main that holds the rows for a nested instance's own
     /// (they are written in that main's space, #2091).
     pub(super) scale: f64,
+}
+
+/// The factor the Scale tool gave an instance (`symbolData`); a junk factor changes nothing.
+pub(super) fn instance_factor(sd: Option<&Kv>) -> f64 {
+    sd.and_then(|s| s.get("uniformScaleFactor")).and_then(Kv::f64).filter(|k| (MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR).contains(k)).unwrap_or(1.0)
 }
 
 /// The nested level an override row restates: its `overrideLevel`, capped; 0 when it has none.
@@ -98,8 +112,8 @@ pub(super) struct Inst<'a> {
     /// Mains being expanded (an instance inside its own main stops there).
     symbols: Vec<String>,
     /// The factor the lengths of the expanded layers take: the instance's `uniformScaleFactor`
-    /// times those of the instances around it (#2091). Override and derived rows are already at
-    /// the instance's scale and take none.
+    /// times those of the instances around it (#2091). Derived rows are already at the
+    /// instance's scale and take none; override rows take the factor of their own instance.
     pub(super) scale: f64,
 }
 
@@ -280,16 +294,17 @@ impl<'a> Mapper<'a> {
                 "characters" => {
                     if let Some(t) = prop_text(val) {
                         o.insert("characters".into(), json!(t));
-                        // Run styles count the chars they were made for: for other chars only
-                        // the value's own apply.
+                        // The value's text data replaces the layer's whole, its runs (or none)
+                        // included, even for the same chars; the layout saved with the layer still
+                        // holds for those.
+                        o.remove("characterStyleOverrides");
+                        o.remove("styleOverrideTable");
                         if own_text(v) != Some(t) {
-                            o.remove("characterStyleOverrides");
-                            o.remove("styleOverrideTable");
                             o.remove("_figLineStarts");
-                            if let Some(tv) = prop_text_data(val) {
-                                let size = o.get("style").and_then(|s| s.get("fontSize")).and_then(Value::as_f64);
-                                char_styles(o, tv, val_scale, size, &mut |w| self.warn(w));
-                            }
+                        }
+                        if let Some(tv) = prop_text_data(val) {
+                            let size = o.get("style").and_then(|s| s.get("fontSize")).and_then(Value::as_f64);
+                            self.char_styles(o, tv, val_scale, size);
                         }
                     }
                 }
@@ -299,6 +314,29 @@ impl<'a> Mapper<'a> {
         if !refs.is_empty() {
             o.insert("componentPropertyReferences".into(), Value::Object(refs));
         }
+    }
+
+    /// The property assignments that apply to an instance of `sym`, each with its layer's scale:
+    /// every layer of the view contributes down to one with an empty list (the outer layer's wins per definition), and a copy of a
+    /// definition that another variant owns is ignored, as only the current main's copy applies.
+    fn effective_assignments(&self, v: &View<'a>, sym: &str) -> Vec<(&'a Kv<'a>, f64)> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (layer, scale) in v.layers.iter().zip(&v.scales).rev() {
+            let list = layer.get("componentPropAssignments").map(Kv::list);
+            for a in list.unwrap_or_default() {
+                let Some(def) = a.get("defID").and_then(guid) else { continue };
+                if self.prop_owners.get(&def).is_some_and(|owners| !owners.contains(sym)) || !seen.insert(def) {
+                    continue;
+                }
+                out.push((a, *scale));
+            }
+            // An empty list clears what the layers below assigned.
+            if list.is_some_and(<[_]>::is_empty) {
+                break;
+            }
+        }
+        out
     }
 
     /// An instance's main and properties; the context its expanded layers are built in.
@@ -317,9 +355,9 @@ impl<'a> Mapper<'a> {
             return None;
         };
         o.insert("componentId".into(), json!(sym));
-        let assignments = v.list("componentPropAssignments");
+        let assignments = self.effective_assignments(v, &sym);
         let mut props = Obj::new();
-        for a in assignments {
+        for &(a, _) in &assignments {
             let Some((name, ty)) = a.get("defID").and_then(guid).and_then(|d| self.prop_def(&d).cloned()) else { continue };
             let val = assigned(a);
             let p = match ty {
@@ -348,6 +386,12 @@ impl<'a> Mapper<'a> {
         // Overrides by id path below this instance (the instance itself is addressed by its main's id).
         let own_path: Vec<String> = outer.map(|i| [i.path.as_slice(), &[id.to_string()]].concat()).unwrap_or_default();
         let scope = self.override_scope(&sym);
+        // The scale the Scale tool gave the instance; a junk factor changes nothing.
+        let factor = sd
+            .and_then(|s| s.get("uniformScaleFactor"))
+            .and_then(Kv::f64)
+            .filter(|k| (MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR).contains(k))
+            .unwrap_or(1.0);
         let mut overrides: Overrides<'a> = BTreeMap::new();
         if let Some(inherited) = outer {
             // Only rows addressed below this instance can apply inside it (every path looked up in
@@ -358,25 +402,42 @@ impl<'a> Mapper<'a> {
                 let mut path = path.clone();
                 // Rows an outer instance wrote for this instance's layers may use their old keys.
                 normalize_override_segment(&mut path, own_path.len(), &scope);
-                overrides.entry(path).or_default().extend(rows.iter().cloned());
+                // The rows are in the main's space of the deepest instance they address, so they
+                // take this instance's factor too; derived rows are at the drawn scale already.
+                overrides.entry(path).or_default().extend(rows.iter().cloned().map(|mut row| {
+                    if row.entry == Entry::Override {
+                        row.scale *= factor;
+                    }
+                    row
+                }));
             }
         }
-        // A nested instance's derived layout is for the size it has in its main: resized here, the
-        // sizes and places in it no longer hold and its layers follow their constraints instead.
+        // A nested instance's derived layout is for the size it has in its main: resized here (and
+        // not laid out again, below), the sizes and places in it no longer hold and its layers
+        // follow their constraints instead.
         // A scaled size is the factor's product, rounded to a float: a looser match.
         let tolerance = if outer.is_some_and(|i| i.scale != 1.0) { 1e-4 } else { 1e-6 };
         let differs = |a: f64, b: f64| (a - b).abs() > tolerance * a.abs().max(b.abs()).max(1.0);
         let outer_scale = outer.map_or(1.0, |i| i.scale);
-        let resized = outer.is_some()
-            && match (self.nodes.get(id).and_then(|b| View::of_scaled(b, outer_scale).size()), v.size()) {
-                (Some(a), Some(b)) => differs(a.0, b.0) || differs(a.1, b.1),
-                (a, b) => a.is_some() != b.is_some(),
-            };
+        let resized = match (outer, self.nodes.get(id).and_then(|b| View::of_scaled(b, outer_scale).size()), v.size()) {
+            (None, ..) => [false; 2],
+            (_, Some(a), Some(b)) => [differs(a.0, b.0), differs(a.1, b.1)],
+            (_, a, b) => [a.is_some() != b.is_some(); 2],
+        };
+        // An outer instance that lays a resized nested instance out again writes derived rows below
+        // it, restating only what changed (in the file, every place and size of a visible layer that
+        // its resize moves is restated): the nested instance's own rows still hold for the rest.
+        // Without such rows they are stale.
+        let relaid = overrides.iter().any(|(path, rows)| path.len() > own_path.len() && rows.iter().any(|r| r.entry == Entry::Derived));
+        let resized = if relaid { [false; 2] } else { resized };
         let mut local: Overrides<'a> = BTreeMap::new();
-        // The lists are at the scale of the layer of this node that holds them.
+        // The lists are at the scale of the layer of this node that holds them. The override rows
+        // are in the main's space, so the instance's own factor scales them too (checked live: an
+        // override stroke weight of 4 draws at 3 under a factor of 0.75); the derived rows are at
+        // the instance's scale already.
         let scale_of = |k: &str| v.find(k).map_or(1.0, |f| f.1);
         let lists = [
-            (sd.and_then(|s| s.get("symbolOverrides")).map(Kv::list).unwrap_or_default(), scale_of("symbolData")),
+            (sd.and_then(|s| s.get("symbolOverrides")).map(Kv::list).unwrap_or_default(), scale_of("symbolData") * factor),
             (v.list("derivedSymbolData"), scale_of("derivedSymbolData")),
         ];
         let source_depth = outer.map_or(0, |i| i.symbols.len());
@@ -394,8 +455,8 @@ impl<'a> Mapper<'a> {
                 // Explicit overrides, then derived layout (stale once the instance is resized).
                 let entry = match (layer, resized) {
                     (0, _) => Entry::Override,
-                    (_, false) => Entry::Derived,
-                    (_, true) => Entry::Stale,
+                    (_, [false, false]) => Entry::Derived,
+                    (_, resized) => Entry::Stale { resized },
                 };
                 local.entry([own_path.as_slice(), &rel].concat()).or_default().push(OverrideRow {
                     row: ov,
@@ -417,10 +478,9 @@ impl<'a> Mapper<'a> {
             rows.sort_by_key(|row| (std::cmp::Reverse(row.source_depth + row.level), std::cmp::Reverse(row.source_depth), row.ordinal));
         }
         // This instance's own property values and slot contents; the outer instances' win.
-        let assignment_scale = v.find("componentPropAssignments").map_or(1.0, |f| f.1);
         let mut all_props: BTreeMap<String, (&'a Kv<'a>, f64)> = BTreeMap::new();
         let mut slot_contents: BTreeMap<String, String> = BTreeMap::new();
-        for a in assignments {
+        for &(a, assignment_scale) in &assignments {
             if let (Some(d), Some(val)) = (a.get("defID").and_then(guid), assigned(a)) {
                 all_props.entry(self.prop_root(&d)).or_insert((val, assignment_scale));
             }
@@ -451,12 +511,11 @@ impl<'a> Mapper<'a> {
         let mut symbols = outer.map(|i| i.symbols.clone()).unwrap_or_default();
         symbols.push(sym.clone());
         let root = outer.map_or_else(|| rest_id.to_string(), |i| i.root.clone());
-        // The scale the Scale tool gave the instance; a junk factor changes nothing.
-        let factor = sd
-            .and_then(|s| s.get("uniformScaleFactor"))
-            .and_then(Kv::f64)
-            .filter(|k| (MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR).contains(k))
-            .unwrap_or(1.0);
+        if factor != 1.0 {
+            // Not a REST field: the factor the importer gives the instance, whose bound lengths draw
+            // at their value times it.
+            o.insert("scaleFactor".into(), json!(factor));
+        }
         let scale = (outer_scale * factor).clamp(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR);
         Some((
             Inst {

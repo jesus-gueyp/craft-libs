@@ -74,12 +74,25 @@ fn saved_line_starts(v: &View, chars: &str) -> Option<Vec<usize>> {
     prev.map(|_| starts)
 }
 
+/// The `text_style` fields a linked style owns whole.
+const FONT_KEYS: [&str; 9] = [
+    "fontFamily",
+    "fontStyle",
+    "fontPostScriptName",
+    "fontSize",
+    "letterSpacing",
+    "_letterSpacingPercent",
+    "lineHeightUnit",
+    "lineHeightPx",
+    "lineHeightPercentFontSize",
+];
+
 impl<'a> Mapper<'a> {
     pub(super) fn text(&mut self, o: &mut Obj, v: &View<'a>) {
         let (key, legacy) = ("styleIdForText", "inheritTextStyleID");
-        let style_node = self.style_link(v, key, legacy).and_then(|s| self.nodes.get(&s).copied());
+        let style_node = self.text_style_node(v);
         // Overrides above the one that links the style beat it; it beats the copies below.
-        let sv = v.styled(style_node.filter(|s| s.get("styleType").and_then(Kv::str) == Some("TEXT")), key, legacy);
+        let sv = v.styled(style_node, key, legacy);
         let found = v.find("textData");
         let (td, td_scale) = (found.map(|f| f.0), found.map_or(1.0, |f| f.1));
         let chars = td.and_then(|t| t.get("characters")).and_then(Kv::str).unwrap_or("");
@@ -89,17 +102,35 @@ impl<'a> Mapper<'a> {
             o.insert("_figLineStarts".into(), json!(starts));
         }
         let mut style = text_style(&sv, None);
-        // The style's typography beats the layer's own copy of it (the copy is stale when the style
-        // changed). The file cannot tell a stale copy of these four values from a deliberate local
-        // one, and "original", "none" and 0 could never be set locally if the style always won, so
-        // a value the layer or an override sets itself is taken as deliberate.
-        if let Some(decoration @ ("NONE" | "UNDERLINE" | "STRIKETHROUGH")) = v.str("textDecoration") {
+        // Font, size, line height and letter spacing belong to the style too: plain overrides
+        // above the link don't unlink it in Figma, which shows the style's values (a row above
+        // that links another style brings that one).
+        let fv = style_node.and_then(|s| sv.through_style(s));
+        if let Some(fv) = &fv {
+            for k in FONT_KEYS {
+                style.remove(k);
+            }
+            style.extend(text_style(fv, None).into_iter().filter(|(k, _)| FONT_KEYS.contains(&k.as_str())));
+        }
+        // Decoration and case are part of a text style: Figma unlinks the style when either is
+        // changed on the layer, so under a linked style a copy on the layer (or an override below
+        // the link) is stale, and a style without them has none ("NONE", "ORIGINAL"). Without a
+        // style, the layer's own value (or an override's) applies.
+        let decoration = match style_node {
+            Some(s) => Some(sv.above_style(s, "textDecoration").unwrap_or("NONE")),
+            None => v.str("textDecoration"),
+        };
+        if let Some(decoration @ ("NONE" | "UNDERLINE" | "STRIKETHROUGH")) = decoration {
             style.insert("textDecoration".into(), json!(decoration));
         }
         if let Some(skip_ink) = v.flag("textDecorationSkipInk") {
             style.insert("textDecorationSkipInk".into(), json!(skip_ink));
         }
-        if let Some(case @ ("ORIGINAL" | "UPPER" | "LOWER" | "TITLE" | "SMALL_CAPS" | "SMALL_CAPS_FORCED")) = v.str("textCase") {
+        let case = match style_node {
+            Some(s) => Some(sv.above_style(s, "textCase").unwrap_or("ORIGINAL")),
+            None => v.str("textCase"),
+        };
+        if let Some(case @ ("ORIGINAL" | "UPPER" | "LOWER" | "TITLE" | "SMALL_CAPS" | "SMALL_CAPS_FORCED")) = case {
             style.insert("textCase".into(), json!(case));
         }
         for k in ["textAlignHorizontal", "textAlignVertical", "textAutoResize", "textTruncation"] {
@@ -113,13 +144,13 @@ impl<'a> Mapper<'a> {
         if let Some(n) = v.num("maxLines").filter(|n| *n >= 1.0) {
             style.insert("maxLines".into(), json!(n));
         }
-        let size = sv.len("fontSize");
+        let size = fv.as_ref().unwrap_or(&sv).len("fontSize");
         if let Some(b) = o.get_mut("style").and_then(|s| s.get_mut("boundVariables")).map(Value::take) {
             style.insert("boundVariables".into(), b);
         }
         o.insert("style".into(), Value::Object(style));
         let Some(td) = td else { return };
-        char_styles(o, td, td_scale, size, &mut |w| self.warn(w));
+        self.char_styles(o, td, td_scale, size);
         let raw = td.get("lines").map(Kv::list).unwrap_or_default();
         let lines: Vec<&str> = raw
             .iter()
@@ -150,6 +181,35 @@ impl<'a> Mapper<'a> {
         if starts.iter().any(|n| *n > 0) {
             o.insert("listStartOffsets".into(), json!(starts));
         }
+    }
+
+    /// Per-character styles of text data `td` (`characterStyleIDs` + `styleOverrideTable`) as REST
+    /// `characterStyleOverrides` + `styleOverrideTable`; `scale`: the factor the lengths of `td` take
+    /// (a scaled instance's layer); `size`: the base font size. An entry that links a text style
+    /// of its own takes that style's type.
+    pub(super) fn char_styles(&mut self, o: &mut Obj, td: &'a Kv<'a>, scale: f64, size: Option<f64>) {
+        let ids: Vec<u64> = td.get("characterStyleIDs").map(Kv::list).unwrap_or_default().iter().filter_map(Kv::f64).map(|i| i as u64).collect();
+        if ids.iter().all(|i| *i == 0) {
+            return;
+        }
+        let mut table = Obj::new();
+        for e in td.get("styleOverrideTable").map(Kv::list).unwrap_or_default() {
+            let Some(sid) = num(e, "styleID") else { continue };
+            let style = self.text_style_node(&View::of(e));
+            let mut s = entry_style(e, style, scale, size);
+            if let Some(fills) = e.get("fillPaints") {
+                s.insert("fills".into(), Value::Array(fills.list().iter().filter_map(|p| paint(p, &mut |w| self.warn(w))).collect()));
+            }
+            table.insert((sid as u64).to_string(), Value::Object(s));
+        }
+        o.insert("characterStyleOverrides".into(), json!(ids));
+        o.insert("styleOverrideTable".into(), Value::Object(table));
+    }
+
+    /// The TEXT style node `v` links (`styleIdForText`, or the older `inheritTextStyleID`).
+    fn text_style_node(&self, v: &View<'a>) -> Option<&'a Kv<'a>> {
+        let style = self.style_link(v, "styleIdForText", "inheritTextStyleID").and_then(|s| self.nodes.get(&s).copied());
+        style.filter(|s| s.get("styleType").and_then(Kv::str) == Some("TEXT"))
     }
 
     /// Carry supported text-path data through the private .fig REST ingress only.
@@ -239,25 +299,18 @@ impl<'a> Mapper<'a> {
     }
 }
 
-/// Per-character styles of text data `td` (`characterStyleIDs` + `styleOverrideTable`) as REST
-/// `characterStyleOverrides` + `styleOverrideTable`; `scale`: the factor the lengths of `td` take
-/// (a scaled instance's layer); `size`: the base font size.
-pub(super) fn char_styles(o: &mut Obj, td: &Kv, scale: f64, size: Option<f64>, warn: &mut dyn FnMut(String)) {
-    let ids: Vec<u64> = td.get("characterStyleIDs").map(Kv::list).unwrap_or_default().iter().filter_map(Kv::f64).map(|i| i as u64).collect();
-    if ids.iter().all(|i| *i == 0) {
-        return;
-    }
-    let mut table = Obj::new();
-    for e in td.get("styleOverrideTable").map(Kv::list).unwrap_or_default() {
-        let Some(sid) = num(e, "styleID") else { continue };
-        let mut s = text_style(&View::of_scaled(e, scale), size);
-        if let Some(fills) = e.get("fillPaints") {
-            s.insert("fills".into(), Value::Array(fills.list().iter().filter_map(|p| paint(p, warn)).collect()));
-        }
-        table.insert((sid as u64).to_string(), Value::Object(s));
-    }
-    o.insert("characterStyleOverrides".into(), json!(ids));
-    o.insert("styleOverrideTable".into(), Value::Object(table));
+/// The REST TypeStyle fields of a text override entry `e` (at factor `scale`; `size`: the base font
+/// size) that links text style `style`: the style's font, size, line height and spacing, with its
+/// case and decoration ("ORIGINAL", "NONE" when it has none), under the entry's own fields, which
+/// Figma draws over the style it links. Without a style, the entry's own fields.
+fn entry_style(e: &Kv, style: Option<&Kv>, scale: f64, size: Option<f64>) -> Obj {
+    let Some(style) = style else { return text_style(&View::of_scaled(e, scale), size) };
+    let sv = View::of_scaled(style, scale);
+    let mut s: Obj = text_style(&sv, None).into_iter().filter(|(k, _)| FONT_KEYS.contains(&k.as_str())).collect();
+    s.insert("textCase".into(), json!(sv.str("textCase").unwrap_or("ORIGINAL")));
+    s.insert("textDecoration".into(), json!(sv.str("textDecoration").unwrap_or("NONE")));
+    s.extend(text_style(&View::of_scaled(e, scale), sv.len("fontSize").or(size)));
+    s
 }
 
 /// The REST TypeStyle fields a node (or text override entry) sets. `size`: the font size that

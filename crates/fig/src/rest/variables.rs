@@ -12,6 +12,11 @@ impl<'a> Mapper<'a> {
             let Some(var) = alias(e.get("variableData")) else { continue };
             let a = json!({"type": "VARIABLE_ALIAS", "id": var});
             let field = e.get("variableField").and_then(Kv::str).unwrap_or("");
+            // A grid spaces its tracks by its row and column gaps: a stack spacing left bound on it
+            // (from before it became a grid) changes nothing Figma draws.
+            if v.str("stackMode") == Some("GRID") && matches!(field, "STACK_SPACING" | "STACK_COUNTER_SPACING") {
+                continue;
+            }
             match (binding_key(field), text_binding_key(field)) {
                 (Some(k), _) => {
                     bound.insert(k.into(), a);
@@ -59,6 +64,15 @@ impl<'a> Mapper<'a> {
                 // A mode of a collection neither named by guid nor resolvable in the file.
                 None if set.get("guid").is_some() || set.get("assetRef").is_some() => lost = true,
                 None => {}
+            }
+        }
+        // A library copy of a collection keeps its mode ids, and a mode chosen for one holds for
+        // the other: Figma shows the copy's variables in it too.
+        let chosen: Vec<(String, Value)> = modes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (id, mode) in chosen {
+            for sibling in super::VarCanon::mode_siblings(&id) {
+                let sibling = self.canonical_collection(&sibling).unwrap_or(sibling);
+                modes.entry(sibling).or_insert(mode.clone());
             }
         }
         if lost {
@@ -154,6 +168,9 @@ pub(super) fn variable_value(d: &Kv) -> Option<Value> {
     if let Some(a) = alias(Some(d)) {
         return Some(json!({"type": "VARIABLE_ALIAS", "id": a}));
     }
+    if let Some(e) = compose_color(d) {
+        return Some(e);
+    }
     let v = d.get("value")?;
     if let Some(c) = v.get("colorValue") {
         return Some(color(c));
@@ -165,4 +182,28 @@ pub(super) fn variable_value(d: &Kv) -> Option<Value> {
         return Some(json!(x));
     }
     v.get("textValue").and_then(Kv::str).map(|s| json!(s))
+}
+
+/// A colour variable's "variable at N% opacity" value (`COMPOSE_COLOR(alias, percent)`), in the
+/// REST `VariableData` expression shape with the alias resolved like [`alias`]. Other expressions
+/// have no value outside a prototype.
+fn compose_color(d: &Kv) -> Option<Value> {
+    if d.get("dataType").and_then(Kv::str) != Some("EXPRESSION") {
+        return None;
+    }
+    let e = d.get("value")?.get("expressionValue")?;
+    if e.get("expressionFunction").and_then(Kv::str) != Some("COMPOSE_COLOR") {
+        return None;
+    }
+    let args = e.get("expressionArguments").map(Kv::list).unwrap_or_default();
+    let [source, percent] = args else { return None };
+    let source = alias(Some(source))?;
+    if percent.get("dataType").and_then(Kv::str) != Some("FLOAT") {
+        return None;
+    }
+    let percent = percent.get("value").and_then(|v| num(v, "floatValue")).filter(|x| x.is_finite())?;
+    Some(json!({"type": "EXPRESSION", "value": {"expressionFunction": "COMPOSE_COLOR", "expressionArguments": [
+        {"type": "ALIAS", "value": {"type": "VARIABLE_ALIAS", "id": source}},
+        {"type": "FLOAT", "value": percent},
+    ]}, "resolvedType": "COLOR"}))
 }

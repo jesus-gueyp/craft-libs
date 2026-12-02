@@ -16,8 +16,10 @@ impl<'a> Mapper<'a> {
         let (h, vert) = (v.len("stackHorizontalPadding").unwrap_or(0.0), v.len("stackVerticalPadding").unwrap_or(0.0));
         o.insert("paddingLeft".into(), json!(h));
         o.insert("paddingTop".into(), json!(vert));
-        o.insert("paddingRight".into(), json!(v.len("stackPaddingRight").unwrap_or(h)));
-        o.insert("paddingBottom".into(), json!(v.len("stackPaddingBottom").unwrap_or(vert)));
+        // The four sides are separate fields and a zero one isn't written: a missing right or bottom
+        // is 0, not the left or top.
+        o.insert("paddingRight".into(), json!(v.len("stackPaddingRight").unwrap_or(0.0)));
+        o.insert("paddingBottom".into(), json!(v.len("stackPaddingBottom").unwrap_or(0.0)));
         let main = match v.str("stackPrimaryAlignItems").or_else(|| v.str("stackJustify")) {
             Some("CENTER") => "CENTER",
             Some("MAX") => "MAX",

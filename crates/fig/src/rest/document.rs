@@ -73,6 +73,8 @@ impl<'a> Mapper<'a> {
                     pending.push((target, 1));
                 }
             }
+            // A slot's content lives on the internal canvas: the instances in it name mains too.
+            pending.extend(slot_contents(node).into_iter().filter(|c| self.nodes.contains_key(c)).map(|c| (c, depth + 1)));
             pending.extend(self.children(&id).into_iter().map(|child| (child, depth + 1)));
         }
         mains
@@ -330,4 +332,23 @@ fn sorted_modes(n: &Kv) -> Vec<(String, Value)> {
         .collect();
     modes.sort_by(|a, b| a.0.cmp(&b.0));
     modes
+}
+
+/// The slot content layers an instance (or the override rows below it) assigns to its slots.
+fn slot_contents(node: &Kv) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending: Vec<(&Kv, usize)> = vec![(node, 0)];
+    while let Some((row, depth)) = pending.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        for a in row.get("componentPropAssignments").map(Kv::list).unwrap_or_default() {
+            let Some(value) = a.get("varValue").filter(|v| v.get("dataType").and_then(Kv::str) == Some("SLOT_CONTENT_ID")) else { continue };
+            found.extend(value.get("value").and_then(|v| v.get("slotContentIdValue")).and_then(|v| v.get("guid")).and_then(guid));
+        }
+        let data = row.get("symbolData");
+        let overrides = data.and_then(|d| d.get("symbolOverrides")).map(Kv::list).unwrap_or_default();
+        pending.extend(overrides.iter().map(|r| (r, depth + 1)));
+    }
+    found
 }
