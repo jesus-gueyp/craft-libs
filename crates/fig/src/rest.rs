@@ -663,6 +663,10 @@ pub(super) struct VarCanon {
     set_modes: HashMap<String, String>,
 }
 
+/// The most sets one mode signature may hold and still count as copies of one collection (a local
+/// collection and the library copies a file keeps of it); past it a chosen mode doesn't spread.
+const MAX_MODE_SIBLINGS: usize = 16;
+
 thread_local! {
     static VAR_CANON: std::cell::RefCell<Option<VarCanon>> = const { std::cell::RefCell::new(None) };
 }
@@ -763,7 +767,11 @@ impl VarCanon {
             let c = c.borrow();
             let Some(t) = c.as_ref() else { return Vec::new() };
             let Some(sig) = t.set_modes.get(id) else { return Vec::new() };
-            t.sets_by_modes.get(sig).map(|v| v.iter().filter(|s| *s != id).cloned().collect()).unwrap_or_default()
+            // More sets than a collection has copies don't share a collection, only mode ids.
+            match t.sets_by_modes.get(sig) {
+                Some(v) if v.len() <= MAX_MODE_SIBLINGS => v.iter().filter(|s| *s != id).cloned().collect(),
+                _ => Vec::new(),
+            }
         })
     }
 

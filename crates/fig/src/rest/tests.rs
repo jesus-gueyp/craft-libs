@@ -1054,6 +1054,61 @@ fn a_mode_chosen_for_a_collection_holds_for_its_library_copy() {
     assert_eq!(screen["explicitVariableModes"], json!({"1:4": "1:91", "1:8": "1:91"}), "{screen}");
 }
 
+/// Library copies share a mode signature only a few at a time: a signature held by more sets than
+/// that is not copies of one collection, and spreading a mode over all of them would write one
+/// entry per set on every layer that chooses a mode.
+#[test]
+fn a_mode_signature_held_by_many_sets_does_not_spread() {
+    let modes = || arr(vec![o(vec![("id", g(90)), ("name", s("Only")), ("sortPosition", s("!"))])]);
+    let mode_map = o(vec![(
+        "entries",
+        arr(vec![o(vec![("variableSetID", o(vec![("guid", g(4))])), ("variableModeID", g(90))])]),
+    )]);
+    let mut nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(4, Some((2, "!")), "VARIABLE_SET", "Set", vec![("variableSetModes", modes())]),
+        node(10, Some((1, "!")), "FRAME", "Screen", vec![("size", xy(100.0, 100.0)), ("variableModeBySetMap", mode_map)]),
+    ];
+    for i in 0..40u64 {
+        let key: &'static str = Box::leak(format!("lib-{i}").into_boxed_str());
+        nodes.push(node(100 + i, Some((2, "\"")), "VARIABLE_SET", "Set", vec![("variableSetModes", modes()), ("key", s(key)), ("version", s("1:1"))]));
+    }
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let screen = named(&json, "Screen");
+    assert_eq!(screen["explicitVariableModes"], json!({"1:4": "1:90"}), "{screen}");
+}
+
+/// A glass effect keeps its look: the file's specular, refraction and chromatic aberration fields
+/// are the REST light, refraction, depth and dispersion (checked against the Plugin API on a
+/// real style: specularAngle 315 / specularIntensity 0.7 / refractionIntensity 0 /
+/// refractionRadius 20 / chromaticAberration 0.2 read as lightAngle 315, lightIntensity 0.7,
+/// refraction 0, depth 20, dispersion 0.2).
+#[test]
+fn a_glass_effect_keeps_its_light_refraction_depth_and_dispersion() {
+    let glass = o(vec![
+        ("type", e("GLASS")),
+        ("radius", f(15.0)),
+        ("visible", Kv::Bool(true)),
+        ("specularAngle", f(315.0)),
+        ("specularIntensity", f(0.7)),
+        ("refractionIntensity", f(0.25)),
+        ("refractionRadius", f(20.0)),
+        ("chromaticAberration", f(0.2)),
+    ]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(10, Some((1, "!")), "FRAME", "Glass", vec![("size", xy(100.0, 100.0)), ("effects", arr(vec![glass]))]),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let fx = &named(&json, "Glass")["effects"][0];
+    for (key, want) in [("lightAngle", 315.0), ("lightIntensity", 0.7), ("refraction", 0.25), ("depth", 20.0), ("dispersion", 0.2), ("radius", 15.0)] {
+        assert!(fx[key].as_f64().is_some_and(|v| (v - want).abs() < 1e-6), "{key}: {fx}");
+    }
+}
+
 /// A grid's gaps are its row and column gaps: a stack spacing variable still bound on it (from
 /// before it became a grid) draws nothing in Figma, so it isn't bound to the gap.
 #[test]

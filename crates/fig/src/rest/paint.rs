@@ -313,6 +313,21 @@ pub(super) fn effect(e: &Kv, k: f64) -> Option<Value> {
             o.insert(key.into(), p);
         }
     }
+    // Glass: the file's specular / refraction / aberration fields under their REST names; the
+    // depth is a length.
+    if ty == "GLASS" {
+        for (from, to, length) in [
+            ("specularAngle", "lightAngle", false),
+            ("specularIntensity", "lightIntensity", false),
+            ("refractionIntensity", "refraction", false),
+            ("refractionRadius", "depth", true),
+            ("chromaticAberration", "dispersion", false),
+        ] {
+            if let Some(x) = num(e, from).and_then(|x| scaled(x, if length { k } else { 1.0 })) {
+                o.insert(to.into(), json!(x));
+            }
+        }
+    }
     if e.get("blurOpType").and_then(Kv::str) == Some("PROGRESSIVE") {
         o.insert("blurType".into(), json!("PROGRESSIVE"));
     }
