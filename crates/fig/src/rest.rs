@@ -661,6 +661,16 @@ pub(super) struct VarCanon {
     /// local one and the library copies the file holds of it) share them.
     sets_by_modes: HashMap<String, Vec<String>>,
     set_modes: HashMap<String, String>,
+    /// The alpha each colour variable takes in each mode of its collection (default mode first),
+    /// by variable id: what a paint bound to it caches in its own opacity (see `paint`).
+    alphas: HashMap<String, Vec<f64>>,
+}
+
+/// What a variable's value resolves to, as far as its alpha is concerned.
+enum Resolved {
+    Colour(f64),
+    Number(f64),
+    Other,
 }
 
 /// The most sets one mode signature may hold and still count as copies of one collection (a local
@@ -734,6 +744,7 @@ impl VarCanon {
         t.sets_by_key = sets.into_iter().map(|(k, (_, id))| (k, id)).collect();
         t.sets_by_modes = by_modes;
         t.set_modes = set_modes;
+        t.alphas = t.colour_alphas(m);
         VAR_CANON.with(|c| *c.borrow_mut() = Some(t));
         VarCanonGuard
     }
@@ -743,16 +754,120 @@ impl VarCanon {
     /// library's own guids) names nothing here, so the asset it also names is tried before it is
     /// kept as it is.
     pub(super) fn resolve(r: &Kv) -> Option<String> {
-        let by_guid = r.get("guid").and_then(guid).filter(|g| g != NO_STYLE);
         VAR_CANON.with(|c| {
             let c = c.borrow();
-            let Some(t) = c.as_ref() else { return by_guid.clone() };
-            if let Some(g) = by_guid.as_ref().filter(|g| t.local.contains(*g)) {
-                return Some(t.by_id.get(g).cloned().unwrap_or_else(|| g.clone()));
+            match c.as_ref() {
+                Some(t) => t.resolve_in(r),
+                None => r.get("guid").and_then(guid).filter(|g| g != NO_STYLE),
             }
-            let by_asset = r.get("assetRef").and_then(|a| a.get("key")).and_then(Kv::str).and_then(|k| t.by_key.get(k)).cloned();
-            by_asset.or(by_guid)
         })
+    }
+
+    fn resolve_in(&self, r: &Kv) -> Option<String> {
+        let by_guid = r.get("guid").and_then(guid).filter(|g| g != NO_STYLE);
+        if let Some(g) = by_guid.as_ref().filter(|g| self.local.contains(*g)) {
+            return Some(self.by_id.get(g).cloned().unwrap_or_else(|| g.clone()));
+        }
+        let by_asset = r.get("assetRef").and_then(|a| a.get("key")).and_then(Kv::str).and_then(|k| self.by_key.get(k)).cloned();
+        by_asset.or(by_guid)
+    }
+
+    /// The alphas colour variable `id` takes in each mode of its collection (default mode first);
+    /// empty for a variable that isn't a colour.
+    pub(super) fn alphas(id: &str) -> Vec<f64> {
+        VAR_CANON.with(|c| c.borrow().as_ref().and_then(|t| t.alphas.get(id).cloned()).unwrap_or_default())
+    }
+
+    /// The collection node a variable belongs to: by guid, or its asset's newest copy.
+    fn set_of(&self, v: &Kv) -> Option<String> {
+        let r = v.get("variableSetID")?;
+        r.get("guid").and_then(guid).or_else(|| r.get("assetRef")?.get("key").and_then(Kv::str).and_then(|k| self.sets_by_key.get(k).cloned()))
+    }
+
+    /// A collection's mode ids, in order (`sortPosition`).
+    fn modes_of(m: &Mapper, set: &str) -> Vec<String> {
+        let Some(n) = m.nodes.get(set) else { return Vec::new() };
+        let mut modes: Vec<(&str, String)> = n
+            .get("variableSetModes")
+            .map(Kv::list)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|x| Some((x.get("sortPosition").and_then(Kv::str).unwrap_or(""), x.get("id").and_then(guid)?)))
+            .collect();
+        modes.sort_by(|a, b| a.0.cmp(b.0));
+        modes.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Every colour variable's alpha in each mode of its collection, resolving aliases and
+    /// "variable at N% opacity" values like the file compare does (`variableAlphas`).
+    fn colour_alphas(&self, m: &Mapper) -> HashMap<String, Vec<f64>> {
+        let mut out = HashMap::new();
+        for (id, n) in &m.nodes {
+            if n.get("type").and_then(Kv::str) != Some("VARIABLE") || n.get("variableDataValues").is_none() {
+                continue;
+            }
+            if n.get("variableResolvedType").and_then(Kv::str).is_some_and(|t| t != "COLOR") {
+                continue;
+            }
+            let Some(set) = self.set_of(n) else { continue };
+            let family = self.set_modes.get(&set).cloned().unwrap_or_else(|| set.clone());
+            let alphas: Vec<f64> = Self::modes_of(m, &set)
+                .into_iter()
+                .filter_map(|mode| {
+                    let modes = HashMap::from([(family.clone(), mode)]);
+                    match self.resolve_variable(m, id, &modes, 0)? {
+                        Resolved::Colour(a) => Some(a),
+                        _ => None,
+                    }
+                })
+                .collect();
+            if !alphas.is_empty() {
+                out.insert(id.clone(), alphas);
+            }
+        }
+        out
+    }
+
+    fn resolve_variable(&self, m: &Mapper, id: &str, modes: &HashMap<String, String>, depth: usize) -> Option<Resolved> {
+        let v = m.nodes.get(id)?;
+        let entries = v.get("variableDataValues")?.get("entries").map(Kv::list).unwrap_or_default();
+        if depth > 12 {
+            return None;
+        }
+        let set = self.set_of(v);
+        let family = set.as_ref().map(|s| self.set_modes.get(s).cloned().unwrap_or_else(|| s.clone()));
+        let mode = family
+            .as_ref()
+            .and_then(|f| modes.get(f).cloned())
+            .or_else(|| set.as_ref().and_then(|s| Self::modes_of(m, s).into_iter().next()));
+        let entry = entries.iter().find(|e| mode.is_some() && e.get("modeID").and_then(guid) == mode).or(entries.first())?;
+        self.resolve_data(m, entry.get("variableData")?, modes, depth + 1)
+    }
+
+    fn resolve_data(&self, m: &Mapper, d: &Kv, modes: &HashMap<String, String>, depth: usize) -> Option<Resolved> {
+        let v = d.get("value")?;
+        if let Some(a) = v.get("alias") {
+            let target = self.resolve_in(a)?;
+            return self.resolve_variable(m, &target, modes, depth);
+        }
+        if num(v, "floatValue").is_some() {
+            return num(v, "floatValue").map(Resolved::Number);
+        }
+        if let Some(c) = v.get("colorValue") {
+            return Some(Resolved::Colour(num(c, "a").unwrap_or(1.0)));
+        }
+        if v.get("boolValue").is_some() || v.get("textValue").is_some() {
+            return Some(Resolved::Other);
+        }
+        let e = v.get("expressionValue")?;
+        let args: Vec<Option<Resolved>> =
+            e.get("expressionArguments").map(Kv::list).unwrap_or_default().iter().map(|a| self.resolve_data(m, a, modes, depth + 1)).collect();
+        if e.get("expressionFunction").and_then(Kv::str) == Some("COMPOSE_COLOR") {
+            if let (Some(Some(Resolved::Colour(a))), Some(Some(Resolved::Number(p)))) = (args.first(), args.get(1)) {
+                return Some(Resolved::Colour(a * (p / 100.0)));
+            }
+        }
+        Some(Resolved::Other)
     }
 
     /// The newest live copy of the library collection with asset key `key`.

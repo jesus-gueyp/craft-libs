@@ -636,6 +636,63 @@ fn a_composed_colour_value_keeps_its_source_and_opacity() {
     assert!(sum.get("1:91").is_none(), "{sum}");
 }
 
+/// A page with three rectangles filled by a paint of the given stored opacity: one bound to a
+/// colour variable whose alpha is 0.5 in Light (the default mode) and 0.14 in Dark, and one
+/// unbound.
+fn bound_opacity_message(stored: f64) -> Kv<'static> {
+    let modes = arr(vec![
+        o(vec![("id", g(90)), ("name", s("Light")), ("sortPosition", s("!"))]),
+        o(vec![("id", g(91)), ("name", s("Dark")), ("sortPosition", s("\""))]),
+    ]);
+    let tint = |a: f64| o(vec![("value", o(vec![("colorValue", o(vec![("r", f(0.1)), ("g", f(0.2)), ("b", f(0.3)), ("a", f(a))]))])), ("dataType", e("COLOR"))]);
+    let values = o(vec![(
+        "entries",
+        arr(vec![
+            o(vec![("modeID", g(90)), ("variableData", tint(0.5))]),
+            o(vec![("modeID", g(91)), ("variableData", tint(0.14))]),
+        ]),
+    )]);
+    let paint = |bound: bool| {
+        let mut fields = vec![("type", e("SOLID")), ("color", rgb(0.1, 0.2, 0.3)), ("opacity", f(stored)), ("visible", Kv::Bool(true))];
+        if bound {
+            fields.push(("colorVar", alias_data(5)));
+        }
+        o(fields)
+    };
+    let rect = |id: u64, pos: &str, name: &str, bound: bool| {
+        node(id, Some((1, pos)), "RECTANGLE", name, vec![("size", xy(4.0, 4.0)), ("fillPaints", arr(vec![paint(bound)]))])
+    };
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(4, Some((2, "!")), "VARIABLE_SET", "Theme", vec![("variableSetModes", modes)]),
+        node(5, Some((2, "\"")), "VARIABLE", "tint", vec![
+            ("variableSetID", o(vec![("guid", g(4))])),
+            ("variableResolvedType", e("COLOR")),
+            ("variableDataValues", values),
+        ]),
+        rect(10, "!", "Bound", true),
+        rect(11, "\"", "Unbound", false),
+    ];
+    o(vec![("nodeChanges", arr(nodes))])
+}
+
+#[test]
+fn a_bound_paint_matching_a_mode_alpha_has_full_own_opacity() {
+    let json = mapped(&bound_opacity_message(0.14)).json;
+    assert_eq!(named(&json, "Bound")["fills"][0]["opacity"], json!(1.0));
+    // An unbound paint keeps the opacity it stores.
+    assert_eq!(named(&json, "Unbound")["fills"][0]["opacity"], json!(f64::from(0.14_f32)));
+}
+
+#[test]
+fn a_bound_paint_matching_no_mode_alpha_divides_by_the_default_mode_alpha() {
+    let json = mapped(&bound_opacity_message(0.25)).json;
+    assert_eq!(named(&json, "Bound")["fills"][0]["opacity"], json!(0.5));
+    assert_eq!(named(&json, "Unbound")["fills"][0]["opacity"], json!(0.25));
+}
+
 #[test]
 fn a_linked_text_style_owns_case_and_decoration() {
     let text = |chars: &str| o(vec![("characters", s(chars))]);
@@ -1054,6 +1111,148 @@ fn a_mode_chosen_for_a_collection_holds_for_its_library_copy() {
     assert_eq!(screen["explicitVariableModes"], json!({"1:4": "1:91", "1:8": "1:91"}), "{screen}");
 }
 
+/// A main component's own root modes win over an instance's for the same collection (checked
+/// live): a nested instance whose main was swapped keeps no stale mode copied from the old main,
+/// and a collection the main's root doesn't set keeps the instance's mode.
+#[test]
+fn a_swapped_instances_modes_follow_its_new_mains_root() {
+    let set_modes = || {
+        arr(vec![
+            o(vec![("id", g(90)), ("name", s("A")), ("sortPosition", s("!"))]),
+            o(vec![("id", g(91)), ("name", s("B")), ("sortPosition", s("\""))]),
+        ])
+    };
+    let mode_map = |pairs: &[(u64, u64)]| {
+        o(vec![(
+            "entries",
+            arr(pairs.iter().map(|&(set, mode)| o(vec![("variableSetID", o(vec![("guid", g(set))])), ("variableModeID", g(mode))])).collect()),
+        )])
+    };
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        n(1, 0, "CANVAS", "Page", vec![]),
+        n(2, 0, "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        n(4, 2, "VARIABLE_SET", "Tone", vec![("variableSetModes", set_modes())]),
+        n(5, 2, "VARIABLE_SET", "Size", vec![("variableSetModes", arr(vec![o(vec![("id", g(70)), ("name", s("S")), ("sortPosition", s("!"))])]))]),
+        // Old and new mains: the new one's root sets Tone only.
+        n(20, 1, "SYMBOL", "Old", vec![("size", xy(10.0, 10.0)), ("variableModeBySetMap", mode_map(&[(4, 90)]))]),
+        n(21, 1, "SYMBOL", "New", vec![("size", xy(10.0, 10.0)), ("variableModeBySetMap", mode_map(&[(4, 91)]))]),
+        n(10, 1, "SYMBOL", "Host", vec![("size", xy(10.0, 10.0))]),
+        n(
+            12,
+            10,
+            "INSTANCE",
+            "Nested",
+            vec![
+                ("size", xy(10.0, 10.0)),
+                ("symbolData", o(vec![("symbolID", g(20))])),
+                ("overriddenSymbolID", g(21)),
+                ("variableModeBySetMap", mode_map(&[(4, 90), (5, 70)])),
+            ],
+        ),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let nested = &named(&json, "Host")["children"][0];
+    assert_eq!(nested["componentId"], "1:21", "{nested}");
+    assert_eq!(nested["explicitVariableModes"]["1:4"], "1:91", "{nested}");
+    assert_eq!(nested["explicitVariableModes"]["1:5"], "1:70", "{nested}");
+}
+
+/// An instance that was not swapped keeps its own mode over its main's root (checked live).
+#[test]
+fn an_unswapped_instance_keeps_its_own_mode_over_its_mains() {
+    let set_modes = || {
+        arr(vec![
+            o(vec![("id", g(90)), ("name", s("A")), ("sortPosition", s("!"))]),
+            o(vec![("id", g(91)), ("name", s("B")), ("sortPosition", s("\""))]),
+        ])
+    };
+    let mode_map = |mode: u64| {
+        o(vec![("entries", arr(vec![o(vec![("variableSetID", o(vec![("guid", g(4))])), ("variableModeID", g(mode))])]))])
+    };
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        n(1, 0, "CANVAS", "Page", vec![]),
+        n(2, 0, "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        n(4, 2, "VARIABLE_SET", "Tone", vec![("variableSetModes", set_modes())]),
+        n(20, 1, "SYMBOL", "Main", vec![("size", xy(10.0, 10.0)), ("variableModeBySetMap", mode_map(91))]),
+        n(
+            12,
+            1,
+            "INSTANCE",
+            "Copy",
+            vec![("size", xy(10.0, 10.0)), ("symbolData", o(vec![("symbolID", g(20))])), ("variableModeBySetMap", mode_map(90))],
+        ),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let copy = named(&json, "Copy");
+    assert_eq!(copy["explicitVariableModes"]["1:4"], "1:90", "{copy}");
+}
+
+/// A linked paint style owns the layer's paints and their variable bindings: a stale node-level
+/// bound fill (or stroke) with another variable gives way to the style's own (checked live).
+#[test]
+fn a_linked_style_beats_a_stale_bound_paint() {
+    let bound = |r: f64, var: u64| o(vec![("type", e("SOLID")), ("color", rgb(r, 0.0, 0.0)), ("opacity", f(1.0)), ("colorVar", alias_data(var))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(3, Some((2, "!")), "RECTANGLE", "Black", vec![("styleType", e("FILL")), ("fillPaints", arr(vec![bound(0.0, 6)]))]),
+        node(
+            10,
+            Some((1, "!")),
+            "ROUNDED_RECTANGLE",
+            "Linked",
+            vec![
+                ("size", xy(10.0, 10.0)),
+                ("fillPaints", arr(vec![bound(1.0, 7)])),
+                ("styleIdForFill", o(vec![("guid", g(3))])),
+                ("strokePaints", arr(vec![bound(1.0, 7)])),
+                ("styleIdForStrokeFill", o(vec![("guid", g(3))])),
+            ],
+        ),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let layer = named(&json, "Linked");
+    for k in ["fills", "strokes"] {
+        assert_eq!(layer[k][0]["color"]["r"].as_f64(), Some(0.0), "{k} {layer}");
+        assert_eq!(layer[k][0]["boundVariables"]["color"]["id"], "1:6", "{k} {layer}");
+    }
+    assert_eq!(layer["styles"]["fill"], "1:3", "{layer}");
+    assert_eq!(layer["styles"]["stroke"], "1:3", "{layer}");
+}
+
+/// A linked style whose paints bind nothing does not take over the layer's bindings: the node-level
+/// bound fill keeps its variable (the exception in `look`).
+#[test]
+fn a_bound_fill_under_a_style_that_binds_nothing_keeps_its_binding() {
+    let bound = |r: f64, var: u64| o(vec![("type", e("SOLID")), ("color", rgb(r, 0.0, 0.0)), ("opacity", f(1.0)), ("colorVar", alias_data(var))]);
+    let plain = |r: f64| o(vec![("type", e("SOLID")), ("color", rgb(r, 0.0, 0.0)), ("opacity", f(1.0))]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(3, Some((2, "!")), "RECTANGLE", "Plain", vec![("styleType", e("FILL")), ("fillPaints", arr(vec![plain(0.0)]))]),
+        node(
+            10,
+            Some((1, "!")),
+            "ROUNDED_RECTANGLE",
+            "Linked",
+            vec![
+                ("size", xy(10.0, 10.0)),
+                ("fillPaints", arr(vec![bound(1.0, 7)])),
+                ("styleIdForFill", o(vec![("guid", g(3))])),
+            ],
+        ),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let layer = named(&json, "Linked");
+    assert_eq!(layer["fills"][0]["boundVariables"]["color"]["id"], "1:7", "{layer}");
+}
+
 /// Library copies share a mode signature only a few at a time: a signature held by more sets than
 /// that is not copies of one collection, and spreading a mode over all of them would write one
 /// entry per set on every layer that chooses a mode.
@@ -1382,6 +1581,82 @@ fn a_nested_instance_resized_without_a_new_layout_drops_its_own_places() {
     let outer = vec![row(&[12], vec![("size", xy(85.0, 36.0))])];
     let label = resized_option(("TEXT", label), option, outer);
     assert_eq!(place_of(&label), (34.0, 8.0), "{label}");
+}
+
+/// The label of an Option (a horizontal auto layout, `option_fields` its extra fields) as a Selector
+/// copy resizes it wider, relaying it out without rows below it. `lead` (its extra fields) is a
+/// layer before the label in the Option main; the label is at `main_x` there and at `row_x` in the
+/// Option's own derived rows, at y 10 in both. Returns the label as mapped.
+fn stale_label(option_fields: Vec<(&'static str, Kv<'static>)>, lead: Option<Vec<(&'static str, Kv<'static>)>>, main_x: f64, row_x: f64) -> Value {
+    let n = |id: u64, parent: u64, ty: &'static str, name: &str, more| node(id, Some((parent, &format!("{id:04}"))), ty, name, more);
+    let mut option_main = vec![("size", xy(90.0, 36.0)), ("stackMode", e("HORIZONTAL"))];
+    option_main.extend(option_fields);
+    let mut nodes = vec![
+        node(1, None, "DOCUMENT", "Document", vec![]),
+        n(2, 1, "CANVAS", "Page", vec![]),
+        n(20, 2, "SYMBOL", "Option", option_main),
+    ];
+    if let Some(mut fields) = lead {
+        fields.extend([("size", xy(80.0, 20.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(0.0, 10.0))]);
+        nodes.push(n(19, 20, "TEXT", "Lead", fields));
+    }
+    let label = vec![("size", xy(38.0, 16.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(main_x, 10.0))];
+    let option = vec![("size", xy(90.0, 36.0)), ("symbolData", o(vec![("symbolID", g(20))])), ("derivedSymbolData", arr(vec![row(&[21], vec![("transform", at(row_x, 10.0))])]))];
+    nodes.extend([
+        n(21, 20, "TEXT", "Label", label),
+        n(10, 2, "SYMBOL", "Selector", vec![("size", xy(320.0, 36.0)), ("stackMode", e("HORIZONTAL"))]),
+        n(12, 10, "INSTANCE", "Option slot", option),
+        n(30, 2, "INSTANCE", "Selector copy", vec![
+            ("size", xy(320.0, 36.0)),
+            ("symbolData", o(vec![("symbolID", g(10))])),
+            ("derivedSymbolData", arr(vec![row(&[12], vec![("size", xy(100.0, 36.0))])])),
+        ]),
+    ]);
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let children = named(&json, "Selector copy")["children"][0]["children"].as_array().cloned().unwrap_or_default();
+    children.into_iter().find(|c| c["name"] == "Label").unwrap_or_default()
+}
+
+/// A stale row's place holds along an axis the stale layout didn't resize (here the height: the
+/// width grew, so the x is the main's, and the y is the row's).
+#[test]
+fn a_stale_row_keeps_its_place_along_an_axis_the_resize_left_alone() {
+    let json = {
+        let label = vec![("size", xy(46.0, 20.0)), ("textAutoResize", e("WIDTH_AND_HEIGHT")), ("transform", at(34.0, 8.0))];
+        let option = (xy(80.0, 36.0), vec![row(&[21], vec![("size", xy(56.0, 20.0)), ("transform", at(12.0, 9.0))])]);
+        let outer = vec![row(&[12], vec![("size", xy(85.0, 36.0))])];
+        resized_option(("TEXT", label), option, outer)
+    };
+    assert_eq!(place_of(&json), (34.0, 9.0), "{json}");
+}
+
+/// Along a resized axis the row's place holds when the layout packs from the start and no layer
+/// ahead grows (checked on a real file: a label after a text sized by its characters, x 60 where
+/// the main's is 100).
+#[test]
+fn a_stale_row_keeps_its_place_on_a_start_aligned_axis_after_fixed_siblings() {
+    let label = stale_label(vec![], Some(vec![]), 100.0, 60.0);
+    assert_eq!(place_of(&label), (60.0, 10.0), "{label}");
+}
+
+#[test]
+fn a_stale_row_drops_its_place_when_a_preceding_sibling_grows() {
+    let label = stale_label(vec![], Some(vec![("stackChildPrimaryGrow", f(1.0))]), 100.0, 60.0);
+    assert_eq!(place_of(&label), (100.0, 10.0), "{label}");
+}
+
+#[test]
+fn a_stale_row_drops_its_place_on_a_resized_axis_that_is_not_start_aligned() {
+    let label = stale_label(vec![("stackPrimaryAlignItems", e("CENTER"))], Some(vec![]), 100.0, 60.0);
+    assert_eq!(place_of(&label), (100.0, 10.0), "{label}");
+}
+
+/// With no layer ahead of it, a stale row on a resized, start-aligned axis takes the main's place:
+/// the row's own x (60) gives way to the main's (100).
+#[test]
+fn a_stale_row_on_a_first_child_keeps_the_mains_place() {
+    let label = stale_label(vec![], None, 100.0, 60.0);
+    assert_eq!(place_of(&label), (100.0, 10.0), "{label}");
 }
 
 /// A page with TEXT styles 3 (Figtree Medium 14/20) and 4 (Mono Bold 10/12), and one layer `Mixed`

@@ -53,6 +53,19 @@ impl<'a> Mapper<'a> {
         if !text_bound.is_empty() {
             o.insert("style".into(), json!({"boundVariables": text_bound}));
         }
+        let (modes, lost) = self.mode_map(v);
+        if lost {
+            self.warn("variable modes of collections that aren't in the file were skipped");
+        }
+        if !modes.is_empty() {
+            o.insert("explicitVariableModes".into(), Value::Object(modes));
+        }
+    }
+
+    /// The modes layer `v` sets for each collection (`variableModeBySetMap`), by REST collection id
+    /// and spread over the library copies of each; and whether some named a collection that isn't
+    /// in the file.
+    fn mode_map(&mut self, v: &View<'a>) -> (Obj, bool) {
         let mut modes = Obj::new();
         let mut lost = false;
         for e in v.get("variableModeBySetMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
@@ -75,11 +88,21 @@ impl<'a> Mapper<'a> {
                 modes.entry(sibling).or_insert(mode.clone());
             }
         }
-        if lost {
-            self.warn("variable modes of collections that aren't in the file were skipped");
+        (modes, lost)
+    }
+
+    /// An instance's modes once its current main is known: the main's own root modes win over the
+    /// instance's for the same collection (checked live: a swapped instance shows its new main's
+    /// mode, not the stale one copied from the nested instance in the old main). Collections the
+    /// main's root doesn't set keep the instance's mode.
+    pub(super) fn main_root_modes(&mut self, o: &mut Obj, main: &'a Kv<'a>) {
+        let (own, _) = self.mode_map(&View::of(main));
+        if own.is_empty() {
+            return;
         }
-        if !modes.is_empty() {
-            o.insert("explicitVariableModes".into(), Value::Object(modes));
+        let modes = o.entry("explicitVariableModes").or_insert_with(|| json!({}));
+        if let Value::Object(m) = modes {
+            m.extend(own);
         }
     }
 }

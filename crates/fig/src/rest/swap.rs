@@ -1,4 +1,4 @@
-use super::paint::paint_bound;
+use super::paint::{paint, paint_bound};
 use super::{Kv, Mapper, Obj, Value, View};
 
 /// One part of a layer's look that a swap can leave as a copy of the previous main's: the wire
@@ -110,6 +110,24 @@ impl<'a> Mapper<'a> {
                 })
             })
             .collect();
+        // Own paints bound to variables are drawn over the old main's linked style (#399): the
+        // instance overrides what the swap would replace, so `look`'s style paints give way here.
+        if let Some(old) = old {
+            for g in &GROUPS {
+                let (Some(k), Some((_, key, legacy))) = (g.bound, g.style) else { continue };
+                let own = view.list(k);
+                let linked = self.style_link(&View::of(base), key, legacy);
+                if base.get(k) != old.get(k)
+                    && linked.is_some()
+                    && linked == self.style_link(&View::of(old), key, legacy)
+                    && own.iter().any(paint_bound)
+                    && let Some(rest) = g.rest.first()
+                {
+                    let drawn: Vec<Value> = own.iter().filter_map(|p| paint(p, &mut |w| self.warn(w))).collect();
+                    o.insert((*rest).into(), Value::Array(drawn));
+                }
+            }
+        }
         if old.is_none() {
             self.warn("swapped instances whose previous component isn't in the file took the new component's look");
         }

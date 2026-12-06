@@ -137,6 +137,50 @@ impl<'a> Mapper<'a> {
         Some(self.layer_tail(head, depth))
     }
 
+    /// The axes (x, y) along which a stale row's place for layer `id` still holds. Along an axis
+    /// the stale layout didn't resize it does; along one it did, only where the parent's auto
+    /// layout puts the layer from the start (MIN alignment) and no sibling before it grows or
+    /// stretches along that axis, so what the row restates is the start-side packing (a label
+    /// sized by its characters ahead of it), which the resize doesn't move. Along the primary
+    /// axis that takes a preceding sibling: without one the layer sits at the padding, where the
+    /// main's place is right and a differing row restates some other change.
+    fn stale_place_axes(&self, id: &str, base: &Kv, parent: Option<&View<'a>>, resized: [bool; 2]) -> [bool; 2] {
+        let mut keep = [!resized[0], !resized[1]];
+        let Some(p) = parent else { return keep };
+        let mode = p.str("stackMode");
+        if !matches!(mode, Some("HORIZONTAL" | "VERTICAL")) || p.str("stackWrap") == Some("WRAP") {
+            return keep;
+        }
+        let parent_id = base.get("parentIndex").and_then(|i| i.get("guid")).and_then(guid);
+        let siblings = parent_id.and_then(|pid| self.kids.get(&pid)).map(Vec::as_slice).unwrap_or_default();
+        let before: Vec<&Kv> = siblings
+            .iter()
+            .take_while(|(_, s)| s != id)
+            .filter_map(|(_, s)| self.nodes.get(s).copied())
+            .filter(|n| n.get("visible").and_then(Kv::bool) != Some(false) && n.get("stackPositioning").and_then(Kv::str) != Some("ABSOLUTE"))
+            .collect();
+        let primary = usize::from(mode == Some("VERTICAL"));
+        for axis in 0..2 {
+            let is_primary = axis == primary;
+            let align = if is_primary {
+                p.str("stackPrimaryAlignItems").or_else(|| p.str("stackJustify"))
+            } else {
+                p.str("stackCounterAlignItems").or_else(|| p.str("stackAlign"))
+            };
+            let grows = |n: &&Kv| {
+                if is_primary {
+                    n.get("stackChildPrimaryGrow").and_then(Kv::f64).is_some_and(|g| g > 0.0)
+                } else {
+                    n.get("stackChildAlignSelf").and_then(Kv::str) == Some("STRETCH")
+                }
+            };
+            if matches!(align, None | Some("MIN")) && !before.iter().any(grows) && (!is_primary || !before.is_empty()) {
+                keep[axis] = true;
+            }
+        }
+        keep
+    }
+
     /// A layer's own fields, and the plan its children are mapped by.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)] // as `layer_filtered`
@@ -216,7 +260,24 @@ impl<'a> Mapper<'a> {
         } else if entries.iter().any(|e| e.entry.is_stale() && (e.row.get("size").is_some() || e.row.get("transform").is_some()))
             && let Some(s) = set_size(main.size())
         {
-            view.fitted = Some((s, set_transform().or_else(|| main.transform()).unwrap_or_default()));
+            // A stale row's place still holds along the axes `stale_place_axes` keeps.
+            let stale_place = || {
+                let (r, k, resized) = entries.iter().rev().find_map(|e| match e.entry {
+                    Entry::Stale { resized } => e.row.get("transform").map(|r| (r, e.scale, resized)),
+                    _ => None,
+                })?;
+                let keep = self.stale_place_axes(id, base, parent, resized);
+                let from = matrix(r)?.as_coeffs();
+                let mut t = main.transform()?.as_coeffs();
+                if keep[0] {
+                    t[4] = scaled(from[4], k)?;
+                }
+                if keep[1] {
+                    t[5] = scaled(from[5], k)?;
+                }
+                Some(Affine::new(t))
+            };
+            view.fitted = Some((s, set_transform().or_else(stale_place).or_else(|| main.transform()).unwrap_or_default()));
         }
         let rest_id = match (inst, &path) {
             (Some(i), Some(p)) => format!("I{};{}", i.root, p.join(";")),
@@ -314,6 +375,8 @@ impl<'a> Mapper<'a> {
                 if let Some(was) = was.filter(|w| *w != sym)
                     && let Some(new_main) = self.nodes.get(&sym).copied()
                 {
+                    // Only a swapped instance takes its new main's root modes; an unswapped one keeps its own (checked live).
+                    self.main_root_modes(&mut o, new_main);
                     let old = self.nodes.get(&was).copied();
                     self.swapped_look(&mut o, &view, base, old, new_main, sub.scale, ty);
                 }
@@ -623,16 +686,22 @@ impl<'a> Mapper<'a> {
 
     /// The look a layer draws: paints with their styles, effects, grids, stroke and corners.
     pub(super) fn look(&mut self, o: &mut Obj, v: &View<'a>, ty: &str) {
-        // Paints, from the shared style when one is linked (the layer's own copy can be stale),
-        // unless the layer's own paints are bound to variables: those bindings must not be lost.
+        // Paints and their variable bindings come from the shared style when one is linked: the
+        // layer's own copy, bindings included, is stale (checked live: a linked style wins over a
+        // node-level bound fill). Exception: a style whose paints bind nothing keeps the layer's own
+        // bindings (files FigCraft wrote hold a style's binding on the layer). A swapped instance's
+        // own bound paints are `swapped_look`'s.
         let mut styles = Obj::new();
-        let own = |k: &str| Some(v.list(k)).filter(|l| l.iter().any(paint_bound));
+        let own = |k: &str, style: Option<&Kv>| {
+            let theirs = style.map(|s| s.get("fillPaints").map(Kv::list).unwrap_or_default());
+            Some(v.list(k)).filter(|l| l.iter().any(paint_bound) && theirs.is_some_and(|t| !t.iter().any(paint_bound)))
+        };
         let fill_style = self.style(v, "styleIdForFill", "inheritFillStyleID", "fill", &mut styles);
-        let fills = own("fillPaints")
+        let fills = own("fillPaints", fill_style)
             .unwrap_or_else(|| fill_style.map_or_else(|| v.list("fillPaints"), |s| s.get("fillPaints").map(Kv::list).unwrap_or_default()));
         o.insert("fills".into(), Value::Array(fills.iter().filter_map(|p| paint(p, &mut |w| self.warn(w))).collect()));
         let stroke_style = self.style(v, "styleIdForStrokeFill", "inheritFillStyleIDForStroke", "stroke", &mut styles);
-        let strokes = own("strokePaints")
+        let strokes = own("strokePaints", stroke_style)
             .unwrap_or_else(|| stroke_style.map_or_else(|| v.list("strokePaints"), |s| s.get("fillPaints").map(Kv::list).unwrap_or_default()));
         o.insert("strokes".into(), Value::Array(strokes.iter().filter_map(|p| paint(p, &mut |w| self.warn(w))).collect()));
         let effect_style = self.style(v, "styleIdForEffect", "inheritEffectStyleID", "effect", &mut styles);

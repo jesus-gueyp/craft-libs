@@ -125,12 +125,35 @@ pub(super) fn paint_bound(p: &Kv) -> bool {
     alias(p.get("colorVar")).is_some() || p.get("stopsVar").map(Kv::list).unwrap_or_default().iter().any(|s| alias(s.get("colorVar")).is_some())
 }
 
+/// A bound paint's own opacity from the `stored` one: 1 when it matches the variable's alpha in
+/// any mode of its collection, else `stored` over the alpha of its default mode.
+///
+/// Figma writes a bound paint with `color.a` = 1 and `opacity` = variable alpha × own opacity, in
+/// whichever mode it cached. FigCraft's exporter writes `color.a` = the resolved alpha and
+/// `opacity` = the own opacity, so a bound paint with `color.a` < 1 already holds its own opacity.
+fn own_opacity(stored: f64, var: Option<&str>, color_alpha: f64) -> f64 {
+    if var.is_some() && color_alpha < 1.0 - 1e-6 {
+        return stored;
+    }
+    let alphas = var.map(super::VarCanon::alphas).unwrap_or_default();
+    // The .fig doesn't say which mode's alpha it cached; a value equal to one mode's alpha reads
+    // as that alpha (Figma files cache under the main's mode, not always the layer's).
+    if alphas.iter().any(|a| (a - stored).abs() < 1e-3) {
+        return 1.0;
+    }
+    match alphas.first() {
+        Some(a) if *a > 0.0 => (stored / a).min(1.0),
+        _ => stored,
+    }
+}
+
 pub(crate) fn paint(p: &Kv, warn: &mut dyn FnMut(String)) -> Option<Value> {
     let ty = p.get("type").and_then(Kv::str)?;
     let mut o = Obj::new();
     o.insert("type".into(), json!(ty));
     if let Some(x) = num(p, "opacity") {
-        o.insert("opacity".into(), json!(x));
+        // A paint bound to a colour variable caches the variable's alpha times its own opacity.
+        o.insert("opacity".into(), json!(own_opacity(x, alias(p.get("colorVar")).as_deref(), p.get("color").and_then(|c| num(c, "a")).unwrap_or(1.0))));
     }
     if let Some(b) = p.get("visible").and_then(Kv::bool) {
         o.insert("visible".into(), json!(b));
