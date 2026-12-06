@@ -1758,3 +1758,33 @@ fn a_property_value_without_runs_clears_the_layers_runs_for_the_same_text() {
     assert!(text.get("characterStyleOverrides").is_none());
     assert!(text.get("styleOverrideTable").is_none());
 }
+
+#[test]
+fn colour_expressions_that_fan_out_resolve_in_bounded_work() {
+    // Each variable is COMPOSE_COLOR over 50 aliases of the one before: evaluating every
+    // argument would take 50^depth steps. Only the colour and percentage are read.
+    let modes = arr(vec![o(vec![("id", g(90)), ("name", s("Light")), ("sortPosition", s("!"))])]);
+    let colour = |id: u64, data: Kv<'static>| {
+        node(id, Some((2, "\"")), "VARIABLE", "v", vec![
+            ("variableSetID", o(vec![("guid", g(4))])),
+            ("variableResolvedType", e("COLOR")),
+            ("variableDataValues", o(vec![("entries", arr(vec![o(vec![("modeID", g(90)), ("variableData", data)])]))])),
+        ])
+    };
+    let mut nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(2, Some((0, "~")), "CANVAS", "Internal", vec![("internalOnly", Kv::Bool(true))]),
+        node(4, Some((2, "!")), "VARIABLE_SET", "Theme", vec![("variableSetModes", modes)]),
+        colour(10, o(vec![("value", o(vec![("colorValue", rgb(0.1, 0.2, 0.3))])), ("dataType", e("COLOR"))])),
+    ];
+    for id in 11..40 {
+        let args = (0..50).map(|_| alias_data(id - 1)).collect();
+        let value = o(vec![("expressionValue", o(vec![("expressionFunction", e("COMPOSE_COLOR")), ("expressionArguments", arr(args))]))]);
+        nodes.push(colour(id, o(vec![("value", value), ("dataType", e("EXPRESSION"))])));
+    }
+    let msg = o(vec![("nodeChanges", arr(nodes))]);
+    let start = std::time::Instant::now();
+    mapped(&msg);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+}

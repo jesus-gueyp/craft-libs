@@ -845,6 +845,9 @@ impl VarCanon {
     }
 
     fn resolve_data(&self, m: &Mapper, d: &Kv, modes: &HashMap<String, String>, depth: usize) -> Option<Resolved> {
+        if depth > 12 {
+            return None;
+        }
         let v = d.get("value")?;
         if let Some(a) = v.get("alias") {
             let target = self.resolve_in(a)?;
@@ -860,9 +863,17 @@ impl VarCanon {
             return Some(Resolved::Other);
         }
         let e = v.get("expressionValue")?;
-        let args: Vec<Option<Resolved>> =
-            e.get("expressionArguments").map(Kv::list).unwrap_or_default().iter().map(|a| self.resolve_data(m, a, modes, depth + 1)).collect();
+        // Only COMPOSE_COLOR's colour and percentage matter: evaluating any other argument would only
+        // multiply the work a hostile file's nested expressions can ask for.
         if e.get("expressionFunction").and_then(Kv::str) == Some("COMPOSE_COLOR") {
+            let args: Vec<Option<Resolved>> = e
+                .get("expressionArguments")
+                .map(Kv::list)
+                .unwrap_or_default()
+                .iter()
+                .take(2)
+                .map(|a| self.resolve_data(m, a, modes, depth + 1))
+                .collect();
             if let (Some(Some(Resolved::Colour(a))), Some(Some(Resolved::Number(p)))) = (args.first(), args.get(1)) {
                 return Some(Resolved::Colour(a * (p / 100.0)));
             }
