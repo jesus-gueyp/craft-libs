@@ -178,6 +178,38 @@ impl<'a> Mapper<'a> {
         def.to_string()
     }
 
+    /// Definition `def` as read from node `from` (a layer of a main, or a main): resolved through
+    /// the components `from` sits in, nearest first, a variant's copy leading on to its set's
+    /// definition; the file-wide lookup when none of them holds it. Ids repeat across components
+    /// (a library copy and a local one can both define `19:0`), so the file-wide maps alone can
+    /// name another component's property.
+    fn owned(&self, from: Option<&str>, def: &str) -> (String, Option<&(String, &'a str)>) {
+        let mut def = def.to_string();
+        let mut at = from.map(str::to_string);
+        for _ in 0..=MAX_DEPTH {
+            let Some(g) = at else { break };
+            let key = (g.clone(), def.clone());
+            if let Some(found) = self.owned_defs.get(&key) {
+                return (def, Some(found));
+            }
+            if let Some(parent) = self.owned_parents.get(&key) {
+                def = parent.clone();
+            }
+            at = self.nodes.get(&g).and_then(|n| n.get("parentIndex")).and_then(|p| p.get("guid")).and_then(guid);
+        }
+        (self.prop_root(&def), self.prop_def(&def))
+    }
+
+    /// [`Self::prop_def`] for a definition read from node `from` (see [`Self::owned`]).
+    fn owned_def(&self, from: Option<&str>, def: &str) -> Option<&(String, &'a str)> {
+        self.owned(from, def).1
+    }
+
+    /// [`Self::prop_root`] for a definition read from node `from` (see [`Self::owned`]).
+    pub(super) fn owned_root(&self, from: Option<&str>, def: &str) -> String {
+        self.owned(from, def).0
+    }
+
     /// The definition `def` names: its own, or the set's for a variant's copy of it.
     fn prop_def(&self, def: &str) -> Option<&(String, &'a str)> {
         let mut def = def;
@@ -264,6 +296,7 @@ impl<'a> Mapper<'a> {
     /// A layer's component property references, and inside an instance the values they take.
     pub(super) fn prop_refs(&mut self, o: &mut Obj, v: &View<'a>, inst: Option<&Inst<'a>>) {
         let mut refs = Obj::new();
+        let from = v.layers.first().and_then(|l| l.get("guid")).and_then(guid);
         for e in v.get("parameterConsumptionMap").and_then(|m| m.get("entries")).map(Kv::list).unwrap_or_default() {
             let field = match e.get("variableField").and_then(Kv::str) {
                 Some("VISIBLE") => "visible",
@@ -280,11 +313,11 @@ impl<'a> Mapper<'a> {
             // Expanded frames must follow their main frame's source link. A direct slot reference
             // makes the engine resolve ownership against the instance, where the property is not defined.
             if !(field == "slot" && inst.is_some())
-                && let Some((name, _)) = self.prop_def(&def)
+                && let Some((name, _)) = self.owned_def(from.as_deref(), &def)
             {
                 refs.insert(field.into(), json!(name));
             }
-            let Some(&(val, val_scale)) = inst.and_then(|i| i.props.get(&self.prop_root(&def))) else { continue };
+            let Some(&(val, val_scale)) = inst.and_then(|i| i.props.get(&self.owned_root(from.as_deref(), &def))) else { continue };
             match field {
                 "visible" => {
                     if let Some(b) = val.get("boolValue").and_then(Kv::bool) {
@@ -346,7 +379,7 @@ impl<'a> Mapper<'a> {
         // An instance swap property value picks the main.
         if let Some(i) = outer
             && let Some(def) = prop_ref(v, "OVERRIDDEN_SYMBOL_ID")
-            && let Some(g) = i.props.get(&self.prop_root(&def)).and_then(|(p, _)| prop_guid(p))
+            && let Some(g) = i.props.get(&self.owned_root(v.layers.first().and_then(|l| l.get("guid")).and_then(guid).as_deref(), &def)).and_then(|(p, _)| prop_guid(p))
         {
             sym = Some(g);
         }
@@ -358,7 +391,7 @@ impl<'a> Mapper<'a> {
         let assignments = self.effective_assignments(v, &sym);
         let mut props = Obj::new();
         for &(a, _) in &assignments {
-            let Some((name, ty)) = a.get("defID").and_then(guid).and_then(|d| self.prop_def(&d).cloned()) else { continue };
+            let Some((name, ty)) = a.get("defID").and_then(guid).and_then(|d| self.owned_def(Some(&sym), &d).cloned()) else { continue };
             let val = assigned(a);
             let p = match ty {
                 "BOOL" => val.and_then(|x| x.get("boolValue")).and_then(Kv::bool).map(|b| json!({"type": "BOOLEAN", "value": b})),
@@ -482,10 +515,10 @@ impl<'a> Mapper<'a> {
         let mut slot_contents: BTreeMap<String, String> = BTreeMap::new();
         for &(a, assignment_scale) in &assignments {
             if let (Some(d), Some(val)) = (a.get("defID").and_then(guid), assigned(a)) {
-                all_props.entry(self.prop_root(&d)).or_insert((val, assignment_scale));
+                all_props.entry(self.owned_root(Some(&sym), &d)).or_insert((val, assignment_scale));
             }
             let Some(def) = a.get("defID").and_then(guid) else { continue };
-            if self.prop_def(&def).is_none_or(|(_, ty)| *ty != "SLOT") {
+            if self.owned_def(Some(&sym), &def).is_none_or(|(_, ty)| *ty != "SLOT") {
                 continue;
             }
             let var_value = a.get("varValue");
@@ -506,7 +539,7 @@ impl<'a> Mapper<'a> {
                 self.warn("slot content assignment target is missing or is not slot content");
                 continue;
             }
-            slot_contents.entry(self.prop_root(&def)).or_insert(target);
+            slot_contents.entry(self.owned_root(Some(&sym), &def)).or_insert(target);
         }
         let mut symbols = outer.map(|i| i.symbols.clone()).unwrap_or_default();
         symbols.push(sym.clone());

@@ -1788,3 +1788,37 @@ fn colour_expressions_that_fan_out_resolve_in_bounded_work() {
     mapped(&msg);
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
 }
+
+/// Definition ids are unique per component, not per file: a variant's copy of its set's property
+/// resolves through that set even when another component defines a property under the same id
+/// (a library copy and a local component, say), for the layer reading it and the instance
+/// assigning it.
+#[test]
+fn a_variants_copy_of_a_property_resolves_through_its_own_set_when_another_component_reuses_the_id() {
+    let defs = arr(vec![o(vec![("id", g(70)), ("name", s("Label")), ("type", e("TEXT")), ("initialValue", text_value("default"))])]);
+    let copies = arr(vec![o(vec![("id", g(71)), ("parentPropDefId", g(70))])]);
+    let other = arr(vec![o(vec![
+        ("id", g(71)),
+        ("name", s("Show Decoration")),
+        ("type", e("BOOL")),
+        ("initialValue", o(vec![("boolValue", Kv::Bool(true))])),
+    ])]);
+    let nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some((0, "!")), "CANVAS", "Page A", vec![]),
+        node(20, Some((1, "!")), "FRAME", "Set", vec![("componentPropDefs", defs)]),
+        node(21, Some((20, "!")), "SYMBOL", "Variant", vec![("componentPropDefs", copies)]),
+        node(121, Some((21, "!")), "TEXT", "Shown", vec![
+            ("textData", o(vec![("characters", s("A main"))])),
+            ("parameterConsumptionMap", prop_ref(71, "TEXT_DATA")),
+        ]),
+        node(60, Some((1, "\"")), "SYMBOL", "Other", vec![("componentPropDefs", other)]),
+        instance_of(30, "Inst", 21, vec![text_assignment(71, "mine")]),
+    ];
+    let json = mapped(&o(vec![("nodeChanges", arr(nodes))])).json;
+    let refs = &named(&json, "Shown")["componentPropertyReferences"];
+    assert!(refs["characters"].as_str().is_some_and(|n| n.starts_with("Label")), "{refs}");
+    let inst = named(&json, "Inst").to_string();
+    assert!(inst.contains("Label") && !inst.contains("Show Decoration"), "{inst}");
+    assert_eq!(shown_text(&json, "Inst"), "mine");
+}

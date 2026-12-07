@@ -435,6 +435,11 @@ struct Mapper<'a> {
     /// The symbols that hold each copy in `prop_parents` (several can share one copy id): only
     /// they read it, so an assignment to a sibling variant's copy has no effect on the others.
     prop_owners: BTreeMap<String, BTreeSet<String>>,
+    /// The same definitions and copies by (the component that holds them, id): definition ids are
+    /// unique per component, not per file, so a layer resolves the ids it reads through the
+    /// components it sits in before falling back to `prop_defs` and `prop_parents`.
+    owned_defs: BTreeMap<(String, String), (String, &'a str)>,
+    owned_parents: BTreeMap<(String, String), String>,
     /// File nodes by asset `key` and `version`: references can name a collection, variable or
     /// style as the asset instead of the guid, and the file carries the resources to resolve
     /// them (the collection node itself says the same `key`).
@@ -486,6 +491,8 @@ impl<'a> Mapper<'a> {
         let mut prop_defs = BTreeMap::new();
         let mut prop_parents = BTreeMap::new();
         let mut prop_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut owned_defs = BTreeMap::new();
+        let mut owned_parents = BTreeMap::new();
         let changes = msg.get("nodeChanges").map(Kv::list).unwrap_or_default();
         // The last change of a GUID wins; a REMOVED change deletes what came before it.
         for n in changes {
@@ -513,9 +520,11 @@ impl<'a> Mapper<'a> {
             for d in n.get("componentPropDefs").map(Kv::list).unwrap_or_default() {
                 let Some(did) = d.get("id").and_then(guid) else { continue };
                 if let (Some(name), Some(ty)) = (d.get("name").and_then(Kv::str), d.get("type").and_then(Kv::str)) {
+                    owned_defs.insert((id.clone(), did.clone()), (format!("{name}#{did}"), ty));
                     prop_defs.insert(did.clone(), (format!("{name}#{did}"), ty));
                 } else if let Some(parent) = d.get("parentPropDefId").and_then(guid) {
                     prop_owners.entry(did.clone()).or_default().insert(id.clone());
+                    owned_parents.insert((id.clone(), did.clone()), parent.clone());
                     prop_parents.insert(did, parent);
                 }
             }
@@ -542,6 +551,8 @@ impl<'a> Mapper<'a> {
             prop_defs,
             prop_parents,
             prop_owners,
+            owned_defs,
+            owned_parents,
             assets,
             styles: Obj::new(),
             components: Obj::new(),

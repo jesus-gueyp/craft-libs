@@ -354,7 +354,10 @@ impl<'a> Mapper<'a> {
         }
         self.prop_refs(&mut o, &view, inst);
         let slot_content = if own == "FRAME" {
-            prop_ref(&view, "SLOT_CONTENT_ID").and_then(|def| inst.and_then(|i| i.slot_contents.get(&self.prop_root(&def)).cloned()))
+            prop_ref(&view, "SLOT_CONTENT_ID").and_then(|def| {
+                let from = view.layers.first().and_then(|l| l.get("guid")).and_then(guid);
+                inst.and_then(|i| i.slot_contents.get(&self.owned_root(from.as_deref(), &def)).cloned())
+            })
         } else {
             None
         };
